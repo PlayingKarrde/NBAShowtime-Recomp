@@ -63,7 +63,7 @@ settings) storage.
 | 65 | set_audit(i, val) | 56 | L |
 | 66 | increment_audit(i, n) | 59 | L |
 | 67–69 | adjustments: validate / get / set | 0 / 37 / 11 | L |
-| 70, 71 | interrupt-safe record ops | 17 / 14 | L |
+| 70, 71 | gcr table entry get / set(table, index, buf): player and world records | 17 / 14 | C |
 | 74, 75 | NVRAM/RTC block access (`0xA4400000`, top at `+0x7FF7`) | 0 | L |
 
 The records live in a RAM copy of NVRAM offsets 0x800-0x7FF0 at `0x8002C508 + offset` (syscall 58
@@ -71,8 +71,9 @@ sets the table up from the game's 0x94-byte layout: audits start at `0x8002CD08`
 the copy from the chip at power-on (`0x80008968`) and writes changed bytes back from a dirty map at
 `0x800344F8 + offset` (`0x80008A30`). The boot snapshot starts after power-on, so the engine
 fills the copy itself from the saved `nvram.bin` (`sync_cmos_shadow` in `src/host/main.c`).
-The game also keeps records on its hard disk (about 240 sectors written per session, e.g. the
-power-up count is restored from there at boot); the engine saves those in `disk.bin`.
+The game also saves the whole image to its hard disk (`CMOS1.FMT`-`CMOS3.FMT`) and loads it back from
+there at boot, past the dirty map, so the power-up count and the player records come from the disk; the
+engine saves those sectors in `disk.bin`. See [disk-format.md](disk-format.md#player-records-cmos1fmt--cmos2fmt--cmos3fmt).
 
 The test switch makes the game `exec("diag.exe")` (syscall 45): the operator menu is a separate
 program on the disk. It writes its adjustments through the same records (e.g. attract sound at
