@@ -50,6 +50,7 @@ add_custom_command(
   DEPENDS ${CMAKE_SOURCE_DIR}/cmake/embed.cmake ${MENU_FONT}
   VERBATIM)
 set(HOST_SOURCES src/host/main.c src/host/renderer_gl.c src/host/input.c src/host/settings.c src/host/menu.c src/host/replay.c
+    src/host/netplay.c src/host/net_udp.c src/host/cmos_image.c
     src/host/ui_gl.c ${CMAKE_BINARY_DIR}/menu_assets.c)
 # Guest float semantics: no FMA contraction (R5000 madd.s is unfused), no strict aliasing games.
 set(GAME_CODE_OPTIONS -ffp-contract=off -fno-strict-aliasing -Wno-unused-label -Wno-unused-parameter
@@ -65,6 +66,9 @@ if(SDL3_FOUND AND NOT RECOMP_TRACE_CALLS)
   add_executable(nbashowtime ${HOST_SOURCES} src/host/game_loader.c)
   target_link_libraries(nbashowtime PRIVATE recomp_runtime_engine SDL3::SDL3 m)
   set_target_properties(nbashowtime PROPERTIES ENABLE_EXPORTS ON) # symbol names in stall reports
+  if(WIN32)
+    target_link_libraries(nbashowtime PRIVATE ws2_32) # netplay sockets
+  endif()
   if(NOT WIN32 AND NOT APPLE)
     # Installed next to its own copy of SDL3 by the launcher.
     set_target_properties(nbashowtime PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
@@ -118,6 +122,9 @@ if(GENERATED_SOURCES)
     target_compile_definitions(nbashowtime PRIVATE NBA_STATIC_GAME)
     target_link_libraries(nbashowtime PRIVATE recomp_runtime game_recomp recomp_runtime SDL3::SDL3 m)
     set_target_properties(nbashowtime PROPERTIES ENABLE_EXPORTS ON)
+    if(WIN32)
+      target_link_libraries(nbashowtime PRIVATE ws2_32)
+    endif()
   endif()
 endif()
 

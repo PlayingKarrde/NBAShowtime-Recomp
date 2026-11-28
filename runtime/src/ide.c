@@ -156,6 +156,10 @@ static void write_sector(uint64_t lba, const uint8_t* in) {
   g_ide_stats.sectors_written++;
 }
 
+/* Host access to sectors (through the overlay), e.g. to set up the game's saved data. */
+void ide_read_lba(uint64_t lba, uint8_t* out) { read_sector(lba, out); }
+void ide_write_lba(uint64_t lba, const uint8_t* in) { write_sector(lba, in); }
+
 /* Hash of every written sector and its LBA (0 when nothing was written). */
 uint64_t ide_overlay_hash(void) {
   uint64_t h = 0;

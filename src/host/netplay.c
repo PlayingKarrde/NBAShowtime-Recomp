@@ -1,0 +1,759 @@
+// Online play: delay-based lockstep over UDP.
+//
+// Star topology: guests talk only to the host. Every vblank N, each machine puts its controls
+// for vblank N + D in a buffer and sends everything the host hasn't acknowledged yet (packets
+// repeat unacknowledged frames, so a lost packet costs nothing once the next arrives). The host
+// merges all players' inputs for a vblank as soon as it has them and sends merged frames back
+// the same way. A machine runs vblank N once it has merged frame N.
+//
+// Packets (little endian): u32 magic "NBAN", u8 type, then the type's fields (see the senders).
+// Every 120 vblanks each machine hashes main RAM; guests send theirs to the host and the host
+// sends its own to the guests. A mismatch means the machines no longer agree (a desync).
+//
+// Testing: NBA_NET_DROP=percent drops sent packets, NBA_NET_LAG=ms delays them.
+#include "netplay.h"
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include <SDL3/SDL.h>
+
+#include "../../runtime/src/statehash.h"
+#include "net_udp.h"
+#include "recomp.h"
+
+#define MAGIC 0x4E41424Eu /* "NBAN" */
+#define RING 512u
+#define MAX_GUESTS 3
+#define MAX_BATCH 40      /* frames per packet */
+#define HASH_EVERY 120
+#define TIMEOUT_NS 8000000000ull
+#define FRAME_MS (1000.0 / 57.0)
+
+enum { P_HELLO = 1, P_WELCOME, P_REJECT, P_SESSION, P_SESSION_ACK, P_INPUT, P_FRAMES, P_PING, P_PONG, P_HASH, P_PAUSE, P_BYE };
+
+typedef struct {
+  int used, alive;
+  NetAddr addr;
+  char name[16];
+  float aspect;
+  int nslots;
+  int slot[4];           /* cabinet slots (0-3) this machine plays, in controller order */
+  uint64_t heard_ns;     /* last packet from it */
+  uint64_t sent_ns;
+  uint64_t ping_ns;
+  double rtt;            /* ms, smoothed */
+  int rtt_n;
+  int paused;
+  int session_acked;
+  int nrec;
+  uint8_t rec[4][76];
+  /* host side, per guest */
+  uint32_t have_input;   /* its inputs for frames [0, have_input) are known */
+  uint16_t input[RING][4];
+  uint32_t acked;        /* it has merged frames [0, acked) */
+} Peer;
+
+static struct {
+  int started, active, hosting, sock;
+  NetConfig cfg;
+  NetSession s;
+  Peer peer[MAX_GUESTS]; /* host: the guests; guest: peer[0] is the host */
+  int npeers;
+  int delay;
+  int nslots, slot[4];   /* this machine's slots, in controller order */
+  uint16_t local[RING][4];
+  uint32_t local_have;
+  uint16_t merged[RING][4];
+  uint32_t merged_have;
+  uint32_t acked_by_host; /* guest: the host has our inputs for [0, acked_by_host) */
+  uint64_t my_hash[16], their_hash[16];
+  uint32_t my_hash_f[16], their_hash_f[16];
+  int desync;
+  char paused_by[16];     /* guest: who has the game paused, from the host */
+  int paused_here;
+  NetPumpFn pump;
+  NetStatusFn status;
+  char summary[128];
+  /* test impairment */
+  int drop_pct, lag_ms;
+  uint32_t rng;
+} N;
+
+/* ---- byte packing ---- */
+typedef struct { uint8_t b[1400]; int n; } Pkt;
+static void w8(Pkt* p, uint32_t v) { p->b[p->n++] = (uint8_t)v; }
+static void w16(Pkt* p, uint32_t v) { w8(p, v & 0xFF), w8(p, v >> 8 & 0xFF); }
+static void w32(Pkt* p, uint32_t v) { w16(p, v & 0xFFFF), w16(p, v >> 16); }
+static void w64(Pkt* p, uint64_t v) { w32(p, (uint32_t)v), w32(p, (uint32_t)(v >> 32)); }
+static void wf(Pkt* p, float f) { uint32_t v; memcpy(&v, &f, 4); w32(p, v); }
+static void wstr(Pkt* p, const char* s, int n) { for (int i = 0; i < n; ++i) w8(p, (uint8_t)(s && i < (int)strlen(s) ? s[i] : 0)); }
+static void begin(Pkt* p, int type) { p->n = 0; w32(p, MAGIC); w8(p, (uint32_t)type); }
+
+typedef struct { const uint8_t* b; int n, i, bad; } Rd;
+static uint32_t r8(Rd* r) { if (r->i + 1 > r->n) { r->bad = 1; return 0; } return r->b[r->i++]; }
+static uint32_t r16(Rd* r) { const uint32_t a = r8(r); return a | r8(r) << 8; }
+static uint32_t r32(Rd* r) { const uint32_t a = r16(r); return a | r16(r) << 16; }
+static uint64_t r64(Rd* r) { const uint64_t a = r32(r); return a | (uint64_t)r32(r) << 32; }
+static float rf(Rd* r) { const uint32_t v = r32(r); float f; memcpy(&f, &v, 4); return f; }
+static void rstr(Rd* r, char* out, int n) { for (int i = 0; i < n; ++i) out[i] = (char)r8(r); out[n - 1] = 0; }
+
+/* ---- sending, with optional simulated loss and lag ---- */
+typedef struct { uint64_t at; NetAddr to; int n; uint8_t b[1400]; } Delayed;
+static Delayed g_delayed[256];
+static int g_ndelayed;
+
+static uint32_t rnd(void) { N.rng = N.rng * 1664525u + 1013904223u; return N.rng >> 8; }
+
+static void send_raw(const NetAddr* to, const Pkt* p) {
+  if (N.drop_pct && (int)(rnd() % 100) < N.drop_pct) return;
+  if (N.lag_ms && g_ndelayed < 256) {
+    Delayed* d = &g_delayed[g_ndelayed++];
+    d->at = SDL_GetTicksNS() + (uint64_t)N.lag_ms * 1000000ull;
+    d->to = *to, d->n = p->n;
+    memcpy(d->b, p->b, (size_t)p->n);
+    return;
+  }
+  net_send(N.sock, to, p->b, p->n);
+}
+
+static void flush_delayed(void) {
+  const uint64_t now = SDL_GetTicksNS();
+  int k = 0;
+  for (int i = 0; i < g_ndelayed; ++i) {
+    if (g_delayed[i].at <= now) net_send(N.sock, &g_delayed[i].to, g_delayed[i].b, g_delayed[i].n);
+    else g_delayed[k++] = g_delayed[i];
+  }
+  g_ndelayed = k;
+}
+
+static void send_to(Peer* p, const Pkt* k) { send_raw(&p->addr, k); p->sent_ns = SDL_GetTicksNS(); }
+
+static void send_simple(Peer* p, int type) { Pkt k; begin(&k, type); send_to(p, &k); }
+
+static void send_ping(Peer* p) {
+  Pkt k;
+  begin(&k, P_PING);
+  w64(&k, SDL_GetTicksNS());
+  send_to(p, &k);
+  p->ping_ns = SDL_GetTicksNS();
+}
+
+static void send_reject(const NetAddr* to, const char* why) {
+  Pkt k;
+  begin(&k, P_REJECT);
+  wstr(&k, why, 64);
+  send_raw(to, &k);
+}
+
+static void send_session(Peer* p) {
+  Pkt k;
+  begin(&k, P_SESSION);
+  w64(&k, (uint64_t)N.s.clock);
+  w16(&k, N.s.dip);
+  wf(&k, N.s.aspect);
+  w8(&k, (uint32_t)N.s.delay);
+  w8(&k, N.s.human_slots);
+  uint8_t mine = 0;
+  for (int i = 0; i < p->nslots; ++i) mine |= (uint8_t)(1u << p->slot[i]);
+  w8(&k, mine);
+  for (int i = 0; i < 4; ++i) wstr(&k, N.s.names[i], 16);
+  w8(&k, (uint32_t)N.s.have_adj);
+  if (N.s.have_adj)
+    for (int i = 0; i < 404; ++i) w8(&k, N.s.adj[i]);
+  w8(&k, (uint32_t)N.s.nrec);
+  for (int r = 0; r < N.s.nrec; ++r) {
+    w8(&k, N.s.rec_slot[r]);
+    for (int i = 0; i < 76; ++i) w8(&k, N.s.rec[r][i]);
+  }
+  send_to(p, &k);
+}
+
+/* guest -> host: our unacknowledged inputs */
+static void send_inputs(void) {
+  Peer* h = &N.peer[0];
+  Pkt k;
+  begin(&k, P_INPUT);
+  w32(&k, N.merged_have);
+  const uint32_t first = N.acked_by_host;
+  uint32_t n = N.local_have - first;
+  if (n > MAX_BATCH) n = MAX_BATCH;
+  w32(&k, first);
+  w8(&k, n);
+  w8(&k, (uint32_t)N.nslots);
+  for (uint32_t f = first; f < first + n; ++f)
+    for (int s = 0; s < N.nslots; ++s) w16(&k, N.local[f % RING][s]);
+  send_to(h, &k);
+}
+
+/* host -> guest: merged frames it hasn't acknowledged, and our ack of its inputs */
+static void send_frames(Peer* p) {
+  Pkt k;
+  begin(&k, P_FRAMES);
+  w32(&k, p->have_input);
+  const uint32_t first = p->acked;
+  uint32_t n = N.merged_have - first;
+  if (n > MAX_BATCH) n = MAX_BATCH;
+  w32(&k, first);
+  w8(&k, n);
+  for (uint32_t f = first; f < first + n; ++f)
+    for (int s = 0; s < 4; ++s) w16(&k, N.merged[f % RING][s]);
+  /* who has the game paused (empty: nobody) */
+  const char* who = N.paused_here ? N.cfg.name : "";
+  for (int i = 0; i < N.npeers; ++i)
+    if (N.peer[i].alive && N.peer[i].paused) who = N.peer[i].name;
+  wstr(&k, who, 16);
+  send_to(p, &k);
+}
+
+static void send_hash(Peer* p, uint32_t frame, uint64_t h) {
+  Pkt k;
+  begin(&k, P_HASH);
+  w32(&k, frame);
+  w64(&k, h);
+  send_to(p, &k);
+}
+
+/* ---- state ---- */
+static void set_status(const char* fmt, ...) {
+  char buf[160];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  if (N.status) N.status(buf);
+}
+
+static void check_hash(uint32_t frame) {
+  const int i = (int)(frame / HASH_EVERY % 16);
+  if (N.my_hash_f[i] != frame || N.their_hash_f[i] != frame || N.desync) return;
+  if (N.my_hash[i] != N.their_hash[i]) {
+    N.desync = 1;
+    fprintf(stderr, "netplay: DESYNC at vblank %u: the machines no longer agree (RAM hash %016llx here, %016llx there)\n",
+            frame, (unsigned long long)N.my_hash[i], (unsigned long long)N.their_hash[i]);
+  }
+}
+
+static void rtt_sample(Peer* p, uint64_t sent) {
+  const double ms = (SDL_GetTicksNS() - sent) / 1e6;
+  p->rtt = p->rtt_n ? p->rtt * 0.8 + ms * 0.2 : ms;
+  p->rtt_n++;
+}
+
+static Peer* peer_by_addr(const NetAddr* a) {
+  for (int i = 0; i < N.npeers; ++i)
+    if (N.peer[i].used && net_addr_equal(&N.peer[i].addr, a)) return &N.peer[i];
+  return NULL;
+}
+
+static void drop_peer(Peer* p, const char* why) {
+  if (!p->alive) return;
+  p->alive = 0;
+  fprintf(stderr, "netplay: %s %s\n", p->name[0] ? p->name : "a player", why);
+  if (!N.hosting) {
+    fprintf(stderr, "netplay: lost the host; carrying on offline\n");
+    N.active = 0;
+    set_status("");
+    return;
+  }
+  int any = 0;
+  for (int i = 0; i < N.npeers; ++i) any |= N.peer[i].alive;
+  if (!any) {
+    fprintf(stderr, "netplay: everyone left; carrying on offline\n");
+    N.active = 0;
+    set_status("");
+  }
+}
+
+/* host: assign slots to a new guest */
+static int take_slots(Peer* p, int want, int count) {
+  uint8_t used = 0;
+  for (int i = 0; i < N.nslots; ++i) used |= (uint8_t)(1u << N.slot[i]);
+  for (int i = 0; i < N.npeers; ++i)
+    if (N.peer[i].used && &N.peer[i] != p)
+      for (int k = 0; k < N.peer[i].nslots; ++k) used |= (uint8_t)(1u << N.peer[i].slot[k]);
+  p->nslots = 0;
+  if (want >= 1 && want <= 4 && !(used & (1u << (want - 1)))) {
+    p->slot[p->nslots++] = want - 1;
+    used |= (uint8_t)(1u << (want - 1));
+  }
+  for (int s = 0; s < 4 && p->nslots < count; ++s)
+    if (!(used & (1u << s))) { p->slot[p->nslots++] = s; used |= (uint8_t)(1u << s); }
+  return p->nslots;
+}
+
+static void handle_packet(const NetAddr* from, const uint8_t* b, int n) {
+  Rd r = {b, n, 0, 0};
+  if (r32(&r) != MAGIC) return;
+  const int type = (int)r8(&r);
+  Peer* p = peer_by_addr(from);
+  if (p) p->heard_ns = SDL_GetTicksNS();
+  switch (type) {
+    case P_HELLO: {
+      if (!N.hosting) return;
+      const uint32_t proto = r8(&r), locals = r8(&r), want = r8(&r);
+      const uint64_t build = r64(&r);
+      const float aspect = rf(&r);
+      char name[16];
+      rstr(&r, name, 16);
+      uint8_t recs[4][76];
+      const uint32_t nrec = r8(&r);
+      for (uint32_t k = 0; k < nrec && k < 4; ++k)
+        for (int i = 0; i < 76; ++i) recs[k][i] = (uint8_t)r8(&r);
+      if (r.bad) return;
+      if (proto != NETPLAY_PROTOCOL) { send_reject(from, "different netplay version: update the game"); return; }
+      if (build != N.cfg.build) { send_reject(from, "different game build: both players need the same version"); return; }
+      if (!p) {
+        if (N.active || N.npeers >= N.cfg.guests) { send_reject(from, "the game is full or already started"); return; }
+        p = &N.peer[N.npeers];
+        memset(p, 0, sizeof *p);
+        p->used = p->alive = 1;
+        p->addr = *from;
+        p->heard_ns = SDL_GetTicksNS();
+        snprintf(p->name, sizeof p->name, "%s", name[0] ? name : "Player");
+        p->aspect = aspect;
+        p->nrec = nrec > 4 ? 4 : (int)nrec;
+        memcpy(p->rec, recs, sizeof recs);
+        if (take_slots(p, (int)want, locals ? (int)locals : 1) == 0) { p->used = 0; send_reject(from, "no free player slot"); return; }
+        N.npeers++;
+        char a[64];
+        net_addr_str(from, a, sizeof a);
+        fprintf(stderr, "netplay: %s joined from %s\n", p->name, a);
+      }
+      Pkt k;
+      begin(&k, P_WELCOME);
+      uint8_t mask = 0;
+      for (int i = 0; i < p->nslots; ++i) mask |= (uint8_t)(1u << p->slot[i]);
+      w8(&k, mask);
+      send_to(p, &k);
+      return;
+    }
+    case P_WELCOME:
+      if (!N.hosting && p) { p->session_acked = 1; /* reused as "welcomed" before the session */ }
+      return;
+    case P_REJECT: {
+      char why[64];
+      rstr(&r, why, 64);
+      if (!N.hosting && p) {
+        fprintf(stderr, "netplay: the host refused: %s\n", why);
+        set_status("The host refused: %s", why);
+        p->alive = 0;
+      }
+      return;
+    }
+    case P_SESSION: {
+      if (N.hosting || !p) return;
+      if (!N.active) {
+        N.s.clock = (int64_t)r64(&r);
+        N.s.dip = (uint16_t)r16(&r);
+        N.s.aspect = rf(&r);
+        N.s.delay = (int)r8(&r);
+        N.s.human_slots = (uint8_t)r8(&r);
+        N.s.my_slots = (uint8_t)r8(&r);
+        for (int i = 0; i < 4; ++i) rstr(&r, N.s.names[i], 16);
+        N.s.have_adj = (int)r8(&r);
+        if (N.s.have_adj)
+          for (int i = 0; i < 404; ++i) N.s.adj[i] = (uint8_t)r8(&r);
+        N.s.nrec = (int)r8(&r);
+        if (N.s.nrec > 4) return;
+        for (int k = 0; k < N.s.nrec; ++k) {
+          N.s.rec_slot[k] = (uint8_t)r8(&r);
+          for (int i = 0; i < 76; ++i) N.s.rec[k][i] = (uint8_t)r8(&r);
+        }
+        if (r.bad) return;
+        N.active = 1; /* netplay_start sees this and returns */
+      }
+      send_simple(p, P_SESSION_ACK);
+      return;
+    }
+    case P_SESSION_ACK:
+      if (N.hosting && p) p->session_acked = 1;
+      return;
+    case P_INPUT: {
+      if (!N.hosting || !p || !p->alive) return;
+      const uint32_t ack = r32(&r), first = r32(&r), cnt = r8(&r), ns = r8(&r);
+      if (r.bad || (int)ns != p->nslots) return;
+      if (ack > p->acked && ack <= N.merged_have) p->acked = ack;
+      for (uint32_t f = first; f < first + cnt; ++f) {
+        uint16_t v[4] = {0};
+        for (uint32_t s = 0; s < ns; ++s) v[s] = (uint16_t)r16(&r);
+        if (r.bad) return;
+        if (f == p->have_input && f - N.merged_have < RING / 2) {
+          memcpy(p->input[f % RING], v, sizeof v);
+          p->have_input++;
+        }
+      }
+      return;
+    }
+    case P_FRAMES: {
+      if (N.hosting || !p) return;
+      const uint32_t ack = r32(&r), first = r32(&r), cnt = r8(&r);
+      if (r.bad) return;
+      if (ack > N.acked_by_host && ack <= N.local_have) N.acked_by_host = ack;
+      for (uint32_t f = first; f < first + cnt; ++f) {
+        uint16_t v[4];
+        for (int s = 0; s < 4; ++s) v[s] = (uint16_t)r16(&r);
+        if (r.bad) return;
+        if (f == N.merged_have) { memcpy(N.merged[f % RING], v, sizeof v); N.merged_have++; }
+      }
+      rstr(&r, N.paused_by, 16);
+      return;
+    }
+    case P_PING: {
+      const uint64_t t = r64(&r);
+      if (r.bad) return;
+      Pkt k;
+      begin(&k, P_PONG);
+      w64(&k, t);
+      send_raw(from, &k);
+      return;
+    }
+    case P_PONG: {
+      const uint64_t t = r64(&r);
+      if (!r.bad && p) rtt_sample(p, t);
+      return;
+    }
+    case P_HASH: {
+      const uint32_t f = r32(&r);
+      const uint64_t h = r64(&r);
+      if (r.bad || !p) return;
+      const int i = (int)(f / HASH_EVERY % 16);
+      N.their_hash[i] = h, N.their_hash_f[i] = f;
+      check_hash(f);
+      return;
+    }
+    case P_PAUSE:
+      if (p) p->paused = (int)r8(&r);
+      return;
+    case P_BYE:
+      if (p) drop_peer(p, "left the game");
+      return;
+    default: return;
+  }
+}
+
+static void poll_net(void) {
+  uint8_t buf[1500];
+  NetAddr from;
+  int n;
+  flush_delayed();
+  while ((n = net_recv(N.sock, &from, buf, sizeof buf)) > 0) handle_packet(&from, buf, n);
+}
+
+/* host: merge every vblank for which all inputs are in */
+static void host_merge(void) {
+  for (;;) {
+    const uint32_t f = N.merged_have;
+    if (f >= N.local_have) return;
+    for (int i = 0; i < N.npeers; ++i)
+      if (N.peer[i].alive && N.peer[i].have_input <= f) return;
+    uint16_t* m = N.merged[f % RING];
+    for (int s = 0; s < 4; ++s) m[s] = INPUT_PLAYER_NEUTRAL;
+    for (int k = 0; k < N.nslots; ++k) m[N.slot[k]] = N.local[f % RING][k];
+    for (int i = 0; i < N.npeers; ++i)
+      if (N.peer[i].alive)
+        for (int k = 0; k < N.peer[i].nslots; ++k) m[N.peer[i].slot[k]] = N.peer[i].input[f % RING][k];
+    N.merged_have++;
+  }
+}
+
+static void service(int force_send) {
+  poll_net();
+  if (!N.active) return;
+  const uint64_t now = SDL_GetTicksNS();
+  if (N.hosting) host_merge();
+  for (int i = 0; i < N.npeers; ++i) {
+    Peer* p = &N.peer[i];
+    if (!p->alive) continue;
+    if (now - p->heard_ns > TIMEOUT_NS && !p->paused) { drop_peer(p, "stopped answering"); if (!N.active) return; continue; }
+    if (force_send || now - p->sent_ns > 8000000ull) {
+      if (N.hosting) send_frames(p);
+      else send_inputs();
+      if (N.paused_here) { Pkt k; begin(&k, P_PAUSE); w8(&k, 1); send_to(p, &k); }
+    }
+    if (now - p->ping_ns > 500000000ull) send_ping(p);
+  }
+}
+
+static int auto_delay(void) {
+  double worst = 0;
+  for (int i = 0; i < N.npeers; ++i)
+    if (N.peer[i].alive && N.peer[i].rtt > worst) worst = N.peer[i].rtt;
+  int d = (int)ceil((worst + 6.0) / FRAME_MS);
+  return d < 1 ? 1 : d > 15 ? 15 : d;
+}
+
+static void begin_lockstep(void) {
+  N.delay = N.s.delay;
+  /* the first `delay` vblanks have no inputs from anyone: neutral */
+  for (uint32_t f = 0; f < (uint32_t)N.delay; ++f)
+    for (int s = 0; s < 4; ++s) N.local[f % RING][s] = INPUT_PLAYER_NEUTRAL;
+  N.local_have = (uint32_t)N.delay;
+  for (int i = 0; i < N.npeers; ++i) {
+    Peer* p = &N.peer[i];
+    for (uint32_t f = 0; f < (uint32_t)N.delay; ++f)
+      for (int s = 0; s < 4; ++s) p->input[f % RING][s] = INPUT_PLAYER_NEUTRAL;
+    p->have_input = (uint32_t)N.delay;
+    p->acked = 0;
+  }
+  N.merged_have = 0;
+  N.acked_by_host = 0;
+  memset(N.my_hash_f, 0xFF, sizeof N.my_hash_f);
+  memset(N.their_hash_f, 0xFF, sizeof N.their_hash_f);
+}
+
+static void make_summary(void) {
+  double rtt = 0;
+  for (int i = 0; i < N.npeers; ++i)
+    if (N.peer[i].alive && N.peer[i].rtt > rtt) rtt = N.peer[i].rtt;
+  char slots[16] = "";
+  for (int k = 0; k < N.nslots; ++k) snprintf(slots + strlen(slots), sizeof slots - strlen(slots), "%sP%d", k ? "+" : "", N.slot[k] + 1);
+  snprintf(N.summary, sizeof N.summary, "Online: %s, %.0f ms, delay %d%s", slots, rtt, N.delay, N.desync ? ", DESYNC" : "");
+}
+
+int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStatusFn status) {
+  memset(&N, 0, sizeof N);
+  N.cfg = *cfg;
+  N.pump = pump;
+  N.status = status;
+  N.hosting = cfg->hosting;
+  N.rng = (uint32_t)SDL_GetTicksNS() | 1;
+  if (getenv("NBA_NET_DROP")) N.drop_pct = atoi(getenv("NBA_NET_DROP"));
+  if (getenv("NBA_NET_LAG")) N.lag_ms = atoi(getenv("NBA_NET_LAG"));
+  if (N.cfg.guests < 1) N.cfg.guests = 1;
+  if (N.cfg.guests > MAX_GUESTS) N.cfg.guests = MAX_GUESTS;
+  if (N.cfg.local_players < 1) N.cfg.local_players = 1;
+  if (net_init() != 0) { fprintf(stderr, "netplay: no network\n"); return -1; }
+  N.sock = net_open(N.hosting ? cfg->port : 0);
+  if (N.sock < 0) { fprintf(stderr, "netplay: cannot open UDP port %u (in use?)\n", N.hosting ? cfg->port : 0); return -1; }
+  N.started = 1;
+
+  if (N.hosting) {
+    /* our own slots */
+    Peer me;
+    memset(&me, 0, sizeof me);
+    N.nslots = 0;
+    take_slots(&me, cfg->slot ? cfg->slot : 1, N.cfg.local_players);
+    N.nslots = me.nslots;
+    memcpy(N.slot, me.slot, sizeof N.slot);
+    fprintf(stderr, "netplay: hosting on UDP port %u, waiting for %d player%s\n", cfg->port, N.cfg.guests, N.cfg.guests > 1 ? "s" : "");
+    uint64_t last_pump = 0, session_last = 0;
+    int sent_session = 0;
+    uint64_t session_t0 = 0;
+    for (;;) {
+      poll_net();
+      const uint64_t now = SDL_GetTicksNS();
+      int joined = 0, measured = 1, acked = 1;
+      for (int i = 0; i < N.npeers; ++i) {
+        Peer* p = &N.peer[i];
+        if (!p->alive) continue;
+        joined++;
+        if (now - p->heard_ns > TIMEOUT_NS) { fprintf(stderr, "netplay: %s stopped answering\n", p->name); p->alive = 0; continue; }
+        if (now - p->ping_ns > 100000000ull) send_ping(p);
+        measured &= p->rtt_n >= 5;
+        acked &= p->session_acked;
+      }
+      if (!sent_session) {
+        if (joined == N.cfg.guests && measured) {
+          N.s.clock = (int64_t)time(NULL);
+          N.s.dip = cfg->dip;
+          N.s.aspect = cfg->aspect;
+          N.s.delay = cfg->delay > 0 ? cfg->delay : auto_delay();
+          N.s.have_adj = cfg->have_adj;
+          memcpy(N.s.adj, cfg->adj, sizeof N.s.adj);
+          /* records: the host's, then each guest's, each with its player's slot */
+          for (int k = 0; k < cfg->nrec && k < N.nslots; ++k) {
+            memcpy(N.s.rec[N.s.nrec], cfg->rec[k], 76);
+            N.s.rec_slot[N.s.nrec++] = (uint8_t)N.slot[k];
+          }
+          for (int i = 0; i < N.npeers; ++i)
+            for (int k = 0; N.peer[i].alive && k < N.peer[i].nrec && k < N.peer[i].nslots && N.s.nrec < 4; ++k) {
+              memcpy(N.s.rec[N.s.nrec], N.peer[i].rec[k], 76);
+              N.s.rec_slot[N.s.nrec++] = (uint8_t)N.peer[i].slot[k];
+            }
+          for (int k = 0; k < N.nslots; ++k) {
+            N.s.human_slots |= (uint8_t)(1u << N.slot[k]);
+            N.s.my_slots |= (uint8_t)(1u << N.slot[k]);
+            snprintf(N.s.names[N.slot[k]], 16, "%s", cfg->name);
+          }
+          for (int i = 0; i < N.npeers; ++i) {
+            Peer* p = &N.peer[i];
+            if (!p->alive) continue;
+            if (p->aspect > N.s.aspect) N.s.aspect = p->aspect;
+            for (int k = 0; k < p->nslots; ++k) {
+              N.s.human_slots |= (uint8_t)(1u << p->slot[k]);
+              snprintf(N.s.names[p->slot[k]], 16, "%s", p->name);
+            }
+          }
+          sent_session = 1;
+          session_t0 = now;
+        } else set_status("Hosting on port %u: waiting for %d more player%s", cfg->port, N.cfg.guests - joined,
+                          N.cfg.guests - joined == 1 ? "" : "s");
+      }
+      if (sent_session) {
+        if (acked) break;
+        if (now - session_last > 100000000ull) {
+          for (int i = 0; i < N.npeers; ++i)
+            if (N.peer[i].alive && !N.peer[i].session_acked) send_session(&N.peer[i]);
+          session_last = now;
+        }
+        if (now - session_t0 > 10000000000ull) { fprintf(stderr, "netplay: a player did not confirm the game\n"); return -1; }
+        set_status("Starting the game");
+      }
+      if (now - last_pump > 10000000ull) { if (N.pump) N.pump(); last_pump = now; }
+      SDL_Delay(1);
+    }
+  } else {
+    Peer* h = &N.peer[0];
+    memset(h, 0, sizeof *h);
+    h->used = h->alive = 1;
+    snprintf(h->name, sizeof h->name, "the host");
+    if (net_resolve(cfg->join, NETPLAY_DEFAULT_PORT, &h->addr) != 0) { fprintf(stderr, "netplay: cannot find %s\n", cfg->join); return -1; }
+    N.npeers = 1;
+    char a[64];
+    net_addr_str(&h->addr, a, sizeof a);
+    fprintf(stderr, "netplay: joining %s\n", a);
+    const uint64_t t0 = SDL_GetTicksNS();
+    uint64_t last_pump = 0, last_hello = 0;
+    h->heard_ns = 0;
+    while (!N.active) {
+      poll_net();
+      const uint64_t now = SDL_GetTicksNS();
+      if (!h->alive) return -1; /* refused */
+      if (!h->session_acked && now - last_hello > 300000000ull) {
+        Pkt k;
+        begin(&k, P_HELLO);
+        w8(&k, NETPLAY_PROTOCOL);
+        w8(&k, (uint32_t)N.cfg.local_players);
+        w8(&k, (uint32_t)cfg->slot);
+        w64(&k, cfg->build);
+        wf(&k, cfg->aspect);
+        wstr(&k, cfg->name, 16);
+        w8(&k, (uint32_t)cfg->nrec);
+        for (int r = 0; r < cfg->nrec; ++r)
+          for (int i = 0; i < 76; ++i) w8(&k, cfg->rec[r][i]);
+        send_to(h, &k);
+        last_hello = now;
+      }
+      if (h->heard_ns && now - h->ping_ns > 100000000ull) send_ping(h);
+      const uint64_t silent = now - (h->heard_ns ? h->heard_ns : t0);
+      if (silent > 20000000000ull) {
+        fprintf(stderr, "netplay: no answer from %s\n", a);
+        set_status("No answer from %s", a);
+        return -1;
+      }
+      set_status(h->session_acked ? "Connected: waiting for the host to start" : "Joining %s", a);
+      if (now - last_pump > 10000000ull) { if (N.pump) N.pump(); last_pump = now; }
+      SDL_Delay(1);
+    }
+    h->session_acked = 0;
+    N.nslots = 0;
+    for (int s = 0; s < 4; ++s)
+      if (N.s.my_slots & (1u << s)) N.slot[N.nslots++] = s;
+    /* the host's slots (what's left of the human ones) */
+    h->nslots = 0;
+    for (int s = 0; s < 4; ++s)
+      if ((N.s.human_slots & ~N.s.my_slots) & (1u << s)) h->slot[h->nslots++] = s;
+  }
+  N.active = 1;
+  begin_lockstep();
+  make_summary();
+  fprintf(stderr, "netplay: game on: you play %s; input delay %d vblank%s (%.0f ms); culling aspect %.2f\n",
+          N.summary + 8, N.delay, N.delay == 1 ? "" : "s", N.delay * FRAME_MS, N.s.aspect);
+  set_status("");
+  *out = N.s;
+  return 0;
+}
+
+int netplay_active(void) { return N.active; }
+
+void netplay_frame(uint64_t vblank, InputFrame* io) {
+  if (!N.active) return;
+  const uint32_t f = (uint32_t)vblank;
+  /* this vblank's controls are for vblank f + delay */
+  const uint32_t target = f + (uint32_t)N.delay;
+  uint16_t mine[4];
+  for (int k = 0; k < N.nslots; ++k) mine[k] = input_player_get(io, k);
+  while (N.local_have <= target) {
+    memcpy(N.local[N.local_have % RING], mine, sizeof mine);
+    N.local_have++;
+  }
+  if (f % HASH_EVERY == 0) {
+    const int i = (int)(f / HASH_EVERY % 16);
+    N.my_hash[i] = state_hash(recomp_rdram, RECOMP_RAM_SIZE, 0);
+    N.my_hash_f[i] = f;
+    for (int p = 0; p < N.npeers; ++p)
+      if (N.peer[p].alive) send_hash(&N.peer[p], f, N.my_hash[i]);
+    check_hash(f);
+  }
+  service(1);
+  const uint64_t t0 = SDL_GetTicksNS();
+  uint64_t last_pump = t0;
+  int shown = 0;
+  while (N.active && N.merged_have <= f) {
+    SDL_Delay(1);
+    service(0);
+    const uint64_t now = SDL_GetTicksNS();
+    if (now - last_pump > 10000000ull) { if (N.pump) N.pump(); last_pump = now; }
+    if (now - t0 > 250000000ull) {
+      const char* who = N.paused_by;
+      for (int i = 0; i < N.npeers && N.hosting; ++i)
+        if (N.peer[i].alive && N.peer[i].paused) who = N.peer[i].name;
+      if (who[0]) set_status("Paused by %s", who);
+      else set_status("Waiting for the other player%s", N.npeers > 1 ? "s" : "");
+      shown = 1;
+    }
+  }
+  if (shown) set_status("");
+  if (!N.active) return; /* gone offline: keep the local controls */
+  InputFrame m;
+  memset(&m, 0, sizeof m);
+  for (int s = 0; s < 4; ++s) input_player_set(&m, s, N.merged[f % RING][s]);
+  *io = m;
+  if (f % 57 == 0) make_summary();
+}
+
+void netplay_idle(int paused) {
+  if (!N.active) return;
+  if (paused != N.paused_here) {
+    N.paused_here = paused;
+    for (int i = 0; i < N.npeers; ++i)
+      if (N.peer[i].alive) { Pkt k; begin(&k, P_PAUSE); w8(&k, (uint32_t)paused); send_to(&N.peer[i], &k); }
+  }
+  /* answer pings and keep acknowledging; the peers' timeouts don't run while we're paused */
+  poll_net();
+  const uint64_t now = SDL_GetTicksNS();
+  for (int i = 0; i < N.npeers; ++i) {
+    Peer* p = &N.peer[i];
+    if (!p->alive) continue;
+    if (now - p->sent_ns > 100000000ull) {
+      if (N.hosting) send_frames(p);
+      else send_inputs();
+      Pkt k;
+      begin(&k, P_PAUSE);
+      w8(&k, (uint32_t)paused);
+      send_to(p, &k);
+    }
+    if (now - p->heard_ns > TIMEOUT_NS && !p->paused && !paused) drop_peer(p, "stopped answering");
+  }
+}
+
+void netplay_stop(void) {
+  if (!N.started) return;
+  N.started = 0;
+  for (int r = 0; r < 3; ++r)
+    for (int i = 0; i < N.npeers; ++i)
+      if (N.peer[i].alive) { Pkt k; begin(&k, P_BYE); net_send(N.sock, &N.peer[i].addr, k.b, k.n); }
+  net_close(N.sock);
+  N.sock = -1;
+  N.active = 0;
+}
+
+const char* netplay_summary(void) {
+  if (!N.active) return "";
+  return N.summary;
+}

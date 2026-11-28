@@ -72,6 +72,10 @@ void settings_defaults(Settings* s) {
   s->mute_unfocused = 0;
   s->deadzone = 20;
   settings_default_controls(s);
+  snprintf(s->net_name, sizeof s->net_name, "Player");
+  s->net_port = 7650;
+  s->net_guests = 1;
+  s->net_show_info = 1;
 }
 
 static const char* pad_input_name(int bit) {
@@ -114,6 +118,14 @@ static void parse_line(Settings* s, char* key, char* val) {
   else if (!strcmp(key, "volume")) s->volume = SDL_clamp(atoi(val), 0, 100);
   else if (!strcmp(key, "mute_unfocused")) s->mute_unfocused = on_off(val);
   else if (!strcmp(key, "deadzone")) s->deadzone = SDL_clamp(atoi(val), 0, 90);
+  else if (!strcmp(key, "online_name")) snprintf(s->net_name, sizeof s->net_name, "%s", val);
+  else if (!strcmp(key, "online_port")) { const int p = atoi(val); if (p > 0 && p < 65536) s->net_port = p; }
+  else if (!strcmp(key, "online_guests")) s->net_guests = SDL_clamp(atoi(val), 1, 3);
+  else if (!strcmp(key, "online_address")) snprintf(s->net_address, sizeof s->net_address, "%s", val);
+  else if (!strcmp(key, "online_slot")) s->net_slot = !SDL_strcasecmp(val, "any") ? 0 : SDL_clamp(atoi(val), 0, 4);
+  else if (!strcmp(key, "online_delay")) s->net_delay = !SDL_strcasecmp(val, "auto") ? 0 : SDL_clamp(atoi(val), 0, 10);
+  else if (!strcmp(key, "online_bring")) snprintf(s->net_bring, sizeof s->net_bring, "%s", val);
+  else if (!strcmp(key, "online_show_info")) s->net_show_info = on_off(val);
   else if (!strncmp(key, "key.p", 5) && key[5] >= '1' && key[5] < '1' + KB_PLAYERS && key[6] == '.') {
     const int p = key[5] - '1';
     for (int a = 0; a < ACT_COUNT; ++a)
@@ -232,5 +244,13 @@ void settings_save(void) {
       }
     fputc('\n', f);
   }
+  /* the record's PIN is never written */
+  fprintf(f, "\n[online]\nonline_name = %s\nonline_port = %d\nonline_guests = %d\nonline_address = %s\n", s.net_name,
+          s.net_port, s.net_guests, s.net_address);
+  if (s.net_slot) fprintf(f, "online_slot = %d\n", s.net_slot);
+  else fprintf(f, "online_slot = any\n");
+  if (s.net_delay) fprintf(f, "online_delay = %d\n", s.net_delay);
+  else fprintf(f, "online_delay = auto\n");
+  fprintf(f, "online_bring = %s\nonline_show_info = %s\n", s.net_bring, s.net_show_info ? "on" : "off");
   fclose(f);
 }

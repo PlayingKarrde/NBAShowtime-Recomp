@@ -15,7 +15,8 @@ typedef struct {
   uint32_t codegen;     /* RECOMP_CODEGEN_REVISION of the engine that recorded it */
   int64_t clock;        /* game clock at the start (seconds since 1970, UTC) */
   uint16_t dip;         /* DIP switch word (active low, as the I/O ASIC holds it) */
-  float aspect;         /* render aspect ratio: the widescreen patches change game data */
+  float aspect;         /* aspect ratio of the game's visibility tests (the widescreen patches change
+                           what the game does); the view itself may differ */
   uint64_t nvram_hash;  /* saved data at the start */
   uint64_t disk_hash;
 } ReplayHeader;

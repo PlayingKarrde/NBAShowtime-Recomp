@@ -21,6 +21,8 @@ produced from it on your machine.
   buttons. Works with a keyboard, gamepad or mouse, and saves the settings.
 - The game's saved data (CMOS audits and adjustments, and the records it writes to its hard disk)
   is kept between sessions.
+- Online play for up to four machines (delay-based lockstep), where each player can bring their
+  own saved player record.
 - A launcher that turns the ROM set into a standalone install, so players need neither a
   compiler nor MAME.
 
@@ -62,11 +64,24 @@ changed in the menu (Controls).
 | F9 | service credit |
 | F10 | test switch: the operator menu (audits, adjustments, tests; move with the stick, select with a button) |
 
+### Online play
+One player hosts, the others join, from the menu (Esc → Online) or the command line:
+```bash
+nbashowtime --host                     # UDP port 7650
+nbashowtime --join HOST[:PORT] --bring ALICE
+```
+The host's port must be reachable: on the same network, over a VPN such as Tailscale, or
+forwarded on the host's router. Each player keeps their own display and controls, and the host's
+game adjustments apply to everyone. `--bring` adds one of your saved player records to the game.
+You enter it there with PIN 0000, and its new stats go back into your own save when you quit. See
+[docs/netplay.md](docs/netplay.md) for all options and how it works.
+
 ### Options
 ```
 nbashowtime [--aspect auto|16:9] [--fullscreen] [--window WxH] [--scale S]
             [--vsync] [--volume PERCENT] [--no-sound] [--save-dir DIR] [--no-save] [--perf]
             [--record FILE | --replay FILE] [--hash-log FILE]
+            [--host [PORT] | --join HOST[:PORT]] [--bring NAME[:PIN]] [--slot N] [--delay N]
 ```
 The game starts in free play on a 4-player cabinet; both can be changed under Gameplay.
 
@@ -136,8 +151,8 @@ cmake --build build-clang          # now also builds nbagame.so from generated/
 - [docs/hardware.md](docs/hardware.md): the Vegas hardware as seen by the BIOS and game
 - [docs/syscalls.md](docs/syscalls.md): the BIOS syscall table
 - [docs/disk-format.md](docs/disk-format.md): the game's hard disk format
-- [docs/netplay.md](docs/netplay.md): input recording and replay, determinism checks, and the
-  netplay plan
+- [docs/netplay.md](docs/netplay.md): online play, input recording and replay, and determinism
+  checks
 
 ## Legal
 This project is not affiliated with or endorsed by Midway, Warner Bros., the NBA or NBC.

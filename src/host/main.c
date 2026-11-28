@@ -25,7 +25,9 @@
 //   from the in-game menu: Esc or L3+R3); options given here apply to this run only.
 //   --no-sound     skip audio output
 //   --unthrottled  run as fast as possible
-//   --dump DIR     write rendered frames as PNG (with --dump-every N, --dump-start N)
+//   --dump DIR     write rendered frames as PNG (with --dump-every N, --dump-start N); with
+//                  NBA_DUMP_WINDOW=1 set, the window as shown instead (the online status overlay
+//                  included, plus about one a second while held waiting for the other machines)
 //   --frames N     quit after N frames; --hidden: no visible window (testing)
 //   --record FILE  record the inputs of every vblank (with the clock, DIP switches and aspect
 //                  ratio they need); --replay FILE plays one back instead of the controls. A
@@ -33,6 +35,14 @@
 //   --hash-log FILE write machine state hashes per vblank (--hash-every N): two runs that
 //                  diverge show where (see docs/netplay.md)
 //   --clock T      fixed game clock starting at T (seconds since 1970, UTC); recordings set it
+//   --host [PORT]  host an online game (UDP, default port 7650); --join HOST[:PORT] joins one.
+//                  --guests N (host: machines to wait for, 1-3), --slot N (cabinet player
+//                  slot wanted, 1-4), --players N (controllers on this machine that play),
+//                  --delay N (input delay in vblanks; default from the ping), --name NAME.
+//                  --bring NAME[:PIN] brings one of your saved player records (repeat per
+//                  local player); in the game it is entered with PIN 0000, and its new stats go
+//                  back into your own save when you quit. An online game otherwise starts from
+//                  the boot state with the host's operator adjustments, and saves nothing else.
 #include <math.h>
 #include <stdarg.h>
 #if defined(__linux__)
@@ -64,7 +74,10 @@
 #include "menu.h"
 #include "recomp.h"
 #include "renderer_gl.h"
+#include "cmos_image.h"
+#include "netplay.h"
 #include "replay.h"
+#include "../../runtime/src/statehash.h"
 #include "settings.h"
 #include "vegas.h"
 
@@ -90,7 +103,27 @@ static struct {
   uint64_t hash_every, vblank;
   int recording, replaying, have_dip;
   uint16_t dip;
-  float lock_aspect; /* > 0: recording or replaying, the aspect ratio stays at this */
+  /* > 0: the game's visibility tests (widescreen.c) use this aspect ratio instead of the view's.
+     Those patches change how much work the game does, so runs that must stay identical
+     (recordings, netplay) fix it, while each player's view can still be any ratio up to it. */
+  float cull_aspect;
+  /* online play (netplay.c) */
+  int online;
+  NetConfig net;
+  char net_status[160];
+  int net_connecting;     /* in netplay_start: before the game runs */
+  int net_was_active;     /* to notice the connection dropping */
+  uint64_t net_lost_ns;   /* when it dropped: "Connection lost" banner for a while */
+  uint64_t net_present_ns; /* net_pump's last re-present */
+  int dump_window;        /* NBA_DUMP_WINDOW (tests): --dump writes the window, overlay included */
+  /* records brought online (--bring): where they came from in our own save, and where they are
+     in the session's image */
+  int nbring;
+  const char* bring[4];
+  int bring_from[4], bring_session[4];
+  uint8_t bring_rec[4][CMOS_RECORD_SIZE];
+  uint8_t own_img[CMOS_IMAGE_SIZE];
+  char own_disk[1300];
 } H;
 
 /* ---- aspect ratio ---- */
@@ -117,8 +150,7 @@ static void wanted_view(float* aspect, float* scale) {
   if (wh < 1) wh = 1;
   /* Widescreen is the game's (its patches, widescreen.c); the operator menu shows at 4:3. */
   const int in_game = !recomp_program_count || recomp_program() == &recomp_programs[0];
-  const float want = H.lock_aspect > 0 ? H.lock_aspect : g_settings.aspect > 0 ? g_settings.aspect : (float)ww / wh;
-  const float a = in_game ? clamp_aspect(want) : 4.0f / 3.0f;
+  const float a = in_game ? clamp_aspect(g_settings.aspect > 0 ? g_settings.aspect : (float)ww / wh) : 4.0f / 3.0f;
   *aspect = a;
   /* render at the displayed size: the window height, or less when bars go above and below */
   const float shown_h = ww < wh * a ? ww / a : (float)wh;
@@ -126,12 +158,16 @@ static void wanted_view(float* aspect, float* scale) {
 }
 
 static void update_title(float aspect) {
-  char cur[32], title[96];
+  char cur[32], title[256];
   aspect_name(aspect, cur, sizeof cur);
-  if (g_settings.aspect > 0) snprintf(title, sizeof title, "NBA Showtime  [%s]  Esc: menu", cur);
+  if (H.net_status[0]) snprintf(title, sizeof title, "NBA Showtime  [%s]", H.net_status);
+  else if (netplay_active()) snprintf(title, sizeof title, "NBA Showtime  [%s]  Esc: menu", netplay_summary());
+  else if (g_settings.aspect > 0) snprintf(title, sizeof title, "NBA Showtime  [%s]  Esc: menu", cur);
   else snprintf(title, sizeof title, "NBA Showtime  [Auto: %s]  Esc: menu", cur);
   SDL_SetWindowTitle(H.window, title);
 }
+
+static float cull_aspect(void) { return H.cull_aspect > 0 ? H.cull_aspect : H.aspect; }
 
 /* Follow the window (auto aspect, render scale) and the F2 choice; between frames only. */
 static void apply_view(void) {
@@ -140,7 +176,7 @@ static void apply_view(void) {
   const int aspect_changed = a != H.aspect;
   if (renderer_gl_set_view(sc, a) || aspect_changed) {
     H.aspect = a;
-    widescreen_patch(a);
+    widescreen_patch(cull_aspect());
     free(H.readback); /* --dump: the frame size changed */
     H.readback = NULL;
     if (aspect_changed) update_title(a);
@@ -148,7 +184,6 @@ static void apply_view(void) {
 }
 
 static void cycle_aspect(void) {
-  if (H.lock_aspect > 0) { fprintf(stderr, "aspect ratio: fixed while recording or replaying\n"); return; }
   int cur = 0;
   for (int i = 0; i < N_ASPECTS; ++i)
     if (g_settings.aspect == k_aspects[i].aspect) cur = i;
@@ -198,7 +233,39 @@ static void save_game_data(void) {
   if (H.disk_path[0]) ide_overlay_save(H.disk_path);
 }
 
+/* Online: copy the session's updated records back into our own save, with their real PINs. */
+static void bring_back(void) {
+  if (!H.nbring || !H.online) return; /* --bring only means something online */
+  if (H.verbose) /* did the game pick the records up? (its CMOS copy in RAM) */
+    for (int k = 0; k < H.nbring; ++k) {
+      const int s = H.bring_session[k];
+      const int in_ram = s >= 0 && !memcmp(recomp_rdram + 0x2C508 /* CMOS_SHADOW */ + 0xFDC + s * 80, H.bring_rec[k], 6);
+      fprintf(stderr, "online: record %.6s: session slot %d, %s in the game's CMOS copy\n", (const char*)H.bring_rec[k], s,
+              in_ram ? "present" : "NOT");
+    }
+  static uint8_t img[CMOS_IMAGE_SIZE];
+  if (cmos_read_disk(img) != 0) return;
+  int changed = 0;
+  for (int k = 0; k < H.nbring; ++k) {
+    if (H.bring_from[k] < 0 || H.bring_session[k] < 0) continue;
+    uint8_t rec[CMOS_RECORD_SIZE];
+    cmos_get_record(img, H.bring_session[k], rec);
+    if (memcmp(rec, H.bring_rec[k], 6) != 0) continue; /* not ours any more */
+    memcpy(rec + 6, H.bring_rec[k] + 6, 4);              /* the real PIN */
+    if (!memcmp(rec, H.bring_rec[k], CMOS_RECORD_SIZE)) continue;
+    cmos_set_record(H.own_img, H.bring_from[k], rec);
+    changed = 1;
+  }
+  H.nbring = 0;
+  if (changed) {
+    if (cmos_write_saved(H.own_disk, H.own_img) == 0) fprintf(stderr, "online: your player records were updated in %s\n", H.own_disk);
+    else fprintf(stderr, "online: could not update your player records in %s\n", H.own_disk);
+  }
+}
+
 static void quit(int code) {
+  bring_back();
+  netplay_stop();
   replay_close();
   save_game_data();
   if (H.audio) SDL_DestroyAudioStream(H.audio);
@@ -359,7 +426,62 @@ static void menu_quit(void) { quit(0); }
 
 /* Start the program again with the same arguments (the DIP switches are read at boot). */
 static char** g_argv;
-static void menu_restart(void) {
+
+/* The online options (see the top of this file) and whether each takes a value. */
+static int online_arg(const char* a, const char* next) {
+  if (!strcmp(a, "--host")) return next && next[0] >= '0' && next[0] <= '9' ? 2 : 1;
+  static const char* const with_value[] = {"--join", "--guests", "--slot", "--players", "--delay", "--name", "--bring"};
+  for (size_t i = 0; i < sizeof with_value / sizeof with_value[0]; ++i)
+    if (!strcmp(a, with_value[i])) return next ? 2 : 1;
+  return 0;
+}
+
+#ifdef _WIN32
+/* _execv joins the arguments with spaces: quote the ones that need it. */
+static char* win_quote(const char* a) {
+  if (a[0] && !strpbrk(a, " \t\"")) return (char*)a;
+  char* q = malloc(strlen(a) * 2 + 3);
+  char* o = q;
+  *o++ = '"';
+  for (const char* p = a; *p; ++p) {
+    if (*p == '"') *o++ = '\\';
+    *o++ = *p;
+  }
+  if (o[-1] == '\\') *o++ = '\\';
+  *o++ = '"';
+  *o = 0;
+  return q;
+}
+#endif
+
+/* Start the program again with its arguments, minus any online ones, plus `extra` (NULL-ended).
+   Everything quit() does first: records back to our save, goodbye to the other machines. */
+static void restart_with(const char* const* extra) {
+  int n = 0, nextra = 0;
+  while (g_argv[n]) ++n;
+  while (extra && extra[nextra]) ++nextra;
+  char** av = calloc((size_t)(n + nextra + 1), sizeof *av);
+  int m = 0;
+  av[m++] = g_argv[0];
+  for (int i = 1; i < n; ++i) {
+    const int k = online_arg(g_argv[i], g_argv[i + 1]);
+    if (k) { i += k - 1; continue; }
+    av[m++] = g_argv[i];
+  }
+  for (int i = 0; i < nextra; ++i) av[m++] = (char*)extra[i];
+  av[m] = NULL;
+  if (H.verbose) {
+    fprintf(stderr, "restarting:");
+    for (int i = 0; i < m; ++i) {
+      const int pin = i > 0 && !strcmp(av[i - 1], "--bring") && strchr(av[i], ':');
+      if (pin) fprintf(stderr, " %.*s:****", (int)(strchr(av[i], ':') - av[i]), av[i]);
+      else fprintf(stderr, " %s", av[i]);
+    }
+    fprintf(stderr, "\n");
+  }
+  bring_back();
+  netplay_stop();
+  replay_close();
   save_game_data();
   if (H.audio) SDL_DestroyAudioStream(H.audio);
   if (H.gl) SDL_GL_DestroyContext(H.gl);
@@ -367,20 +489,62 @@ static void menu_restart(void) {
   SDL_Quit();
   fflush(NULL);
 #if defined(_WIN32)
-  _execv(g_argv[0], (const char* const*)g_argv);
+  for (int i = 0; i < m; ++i) av[i] = win_quote(av[i]);
+  _execv(g_argv[0], (const char* const*)av);
 #elif defined(__linux__)
-  execv("/proc/self/exe", g_argv);
+  execv("/proc/self/exe", av);
 #else
-  execv(g_argv[0], g_argv);
+  execv(g_argv[0], av);
 #endif
-  fprintf(stderr, "restart failed; start the game again to apply the new settings\n");
+  fprintf(stderr, "restart failed; start the game again\n");
   exit(1);
+}
+
+static void menu_restart(void) {
+  if (netplay_active()) { fprintf(stderr, "online: the change applies after this game\n"); return; }
+  restart_with(NULL); /* a game that was online and dropped restarts offline */
+}
+
+/* The menu's Online page: restart hosting / joining with the online settings, or offline. */
+static void menu_online(int what) {
+  static char port[16], guests[8], slot[8], delay[8], bring[24];
+  const char* av[24];
+  int n = 0;
+  if (what == MENU_ONLINE_HOST) {
+    snprintf(port, sizeof port, "%d", g_settings.net_port);
+    snprintf(guests, sizeof guests, "%d", g_settings.net_guests);
+    av[n++] = "--host", av[n++] = port, av[n++] = "--guests", av[n++] = guests;
+  } else if (what == MENU_ONLINE_JOIN) {
+    av[n++] = "--join", av[n++] = g_settings.net_address;
+  }
+  if (what != MENU_ONLINE_LEAVE) {
+    av[n++] = "--name", av[n++] = g_settings.net_name[0] ? g_settings.net_name : "Player";
+    if (g_settings.net_slot) { snprintf(slot, sizeof slot, "%d", g_settings.net_slot); av[n++] = "--slot", av[n++] = slot; }
+    if (g_settings.net_delay) { snprintf(delay, sizeof delay, "%d", g_settings.net_delay); av[n++] = "--delay", av[n++] = delay; }
+    if (g_settings.net_bring[0]) {
+      if (g_settings.net_pin[0]) snprintf(bring, sizeof bring, "%s:%s", g_settings.net_bring, g_settings.net_pin);
+      else snprintf(bring, sizeof bring, "%s", g_settings.net_bring);
+      av[n++] = "--bring", av[n++] = bring;
+    }
+  }
+  av[n] = NULL;
+  restart_with(av);
+}
+
+static const char* menu_online_summary(void) { return netplay_summary(); }
+
+/* Online, the menu pauses everyone: keep answering the other machines meanwhile. */
+static void net_check_lost(void);
+static void menu_idle(int open) {
+  netplay_idle(open);
+  net_check_lost();
 }
 
 static void run_menu(void) {
   H.menu_request = 0;
   if (H.audio) SDL_PauseAudioStreamDevice(H.audio);
-  const MenuHost host = {H.window, menu_present, menu_frame_texture, menu_apply, menu_quit, menu_restart};
+  const MenuHost host = {H.window, menu_present, menu_frame_texture, menu_apply, menu_quit, menu_restart, menu_idle, menu_online,
+                         menu_online_summary};
   if (menu_run(&host) != 0) fprintf(stderr, "the menu is unavailable (see above)\n");
   if (H.audio) {
     SDL_ClearAudioStream(H.audio);
@@ -390,6 +554,46 @@ static void run_menu(void) {
   H.wall_base_ns = SDL_GetTicksNS();
   H.virt_base = g_vegas.cop0.cycles / 125e6;
   g_frame_done_ns = 0;
+}
+
+/* ---- online status over the game ---- */
+#define NET_LOST_BANNER_NS 5000000000ull
+
+/* Netplay went offline by itself (the others left or stopped answering). */
+static void net_check_lost(void) {
+  const int active = netplay_active();
+  if (H.net_was_active && !active && !H.net_connecting) {
+    H.net_lost_ns = SDL_GetTicksNS();
+    if (H.window) update_title(H.aspect);
+  }
+  H.net_was_active = active;
+}
+
+static void draw_net_overlay(int ww, int wh) {
+  const char *banner = NULL, *hint = NULL, *corner = NULL;
+  if (H.net_status[0]) {
+    banner = H.net_status;
+    hint = H.net_connecting ? "Cancel" : ""; /* a hint: the game is held */
+  } else if (H.net_lost_ns && SDL_GetTicksNS() - H.net_lost_ns < NET_LOST_BANNER_NS) {
+    banner = "Connection lost: playing offline";
+  } else if (netplay_active() && g_settings.net_show_info) {
+    corner = netplay_summary();
+  }
+  if (banner || corner) menu_draw_overlay(ww, wh, banner, hint, corner);
+}
+
+/* NBA_DUMP_WINDOW (tests): write the window as shown, before the swap. */
+static void dump_window(const char* path, int ww, int wh) {
+  uint8_t* px = malloc((size_t)ww * wh * 4);
+  uint8_t* flip = malloc((size_t)ww * wh * 4);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  glReadPixels(0, 0, ww, wh, GL_RGBA, GL_UNSIGNED_BYTE, px);
+  for (int y = 0; y < wh; ++y) memcpy(flip + (size_t)y * ww * 4, px + (size_t)(wh - 1 - y) * ww * 4, (size_t)ww * 4);
+  raster_sw_write_png(path, flip, ww, wh);
+  fprintf(stderr, "[frame] %s\n", path);
+  free(px);
+  free(flip);
 }
 
 static void on_frame(void* user, uint64_t frame) {
@@ -403,12 +607,19 @@ static void on_frame(void* user, uint64_t frame) {
   SDL_GetWindowSizeInPixels(H.window, &ww, &wh);
   frame_rect(ww, wh, &dx, &dy, &dw, &dh);
   renderer_gl_present(ww, wh, dx, dy, dw, dh, g_settings.sharp_scaling);
+  draw_net_overlay(ww, wh);
+  const int dump = H.dump_dir && frame >= H.dump_start && (frame - H.dump_start) % H.dump_every == 0;
+  if (dump && H.dump_window) {
+    char path[1024];
+    snprintf(path, sizeof path, "%s/win_%06llu.png", H.dump_dir, (unsigned long long)frame);
+    dump_window(path, ww, wh);
+  }
   SDL_GL_SwapWindow(H.window);
   if (g_settings.vsync) glFinish(); /* wait for this vblank here: don't let the driver queue frames (latency) */
   g_frame_done_ns = SDL_GetTicksNS();
   if (H.perf && (g_frame_done_ns - t_emu_end) / 1e6 > g_present_worst) g_present_worst = (g_frame_done_ns - t_emu_end) / 1e6;
 
-  if (H.dump_dir && frame >= H.dump_start && (frame - H.dump_start) % H.dump_every == 0) {
+  if (dump && !H.dump_window) {
     int w, h;
     renderer_gl_size(&w, &h);
     if (!H.readback) H.readback = malloc((size_t)w * h * 4);
@@ -517,6 +728,11 @@ static void on_vblank(void) {
   }
   InputFrame in;
   input_sample(H.frame, &in);
+  if (netplay_active()) {
+    netplay_frame(H.vblank, &in);
+    if (H.vblank % 57 == 0) update_title(H.aspect);
+    net_check_lost();
+  }
   if (H.replaying && !replay_next(&in)) {
     fprintf(stderr, "replay: finished at vblank %llu (swap %llu)\n", (unsigned long long)H.vblank, (unsigned long long)H.frame);
     quit(0);
@@ -608,7 +824,7 @@ static void on_exec_started(RecompContext* ctx, const RecompProgram* p) {
   fprintf(stderr, "exec: %s\n", p == &recomp_programs[0] ? "back to the game" : p->name);
   if (p == &recomp_programs[0]) { /* a fresh game image: patch it again */
     widescreen_reset();
-    widescreen_patch(H.aspect);
+    widescreen_patch(cull_aspect());
   }
 }
 
@@ -633,6 +849,103 @@ static int file_exists(const char* path) {
   FILE* f = fopen(path, "rb");
   if (f) fclose(f);
   return f != NULL;
+}
+
+/* Online, before the game runs: what this machine brings from its own save. */
+static int setup_online_save(void) {
+  static uint8_t factory[CMOS_IMAGE_SIZE];
+  if (cmos_read_disk(factory) != 0) {
+    if (H.nbring) { fprintf(stderr, "online: the disk's CMOS image is unreadable: --bring is not available\n"); return -1; }
+    return 0;
+  }
+  H.net.build ^= state_hash(factory, sizeof factory, 1); /* the disk's records and adjustments too */
+  const int have_own = cmos_read_saved(H.own_disk, H.own_img) == 0;
+  if (!have_own) memcpy(H.own_img, factory, sizeof factory);
+  if (H.net.hosting && have_own) {
+    const uint8_t* adj = H.own_img + CMOS_ADJ_OFFSET;
+    const uint32_t ck = adj[400] | adj[401] << 8 | adj[402] << 16 | (uint32_t)adj[403] << 24;
+    if (cmos_cksum(adj, 400) == ck) { memcpy(H.net.adj, adj, CMOS_ADJ_SIZE); H.net.have_adj = 1; }
+  }
+  for (int k = 0; k < H.nbring; ++k) {
+    char name[16], *pin;
+    snprintf(name, sizeof name, "%s", H.bring[k]);
+    if ((pin = strchr(name, ':')) != NULL) *pin++ = 0;
+    const int slot = cmos_find_record(H.own_img, name, pin);
+    H.bring_from[k] = slot;
+    H.bring_session[k] = -1;
+    if (slot < 0) { fprintf(stderr, "online: no saved player record \"%s\" (see tools/records/nbarecords.py list)\n", H.bring[k]); return -1; }
+    cmos_get_record(H.own_img, slot, H.bring_rec[k]);
+    memcpy(H.net.rec[k], H.bring_rec[k], CMOS_RECORD_SIZE);
+    memcpy(H.net.rec[k] + 6, "0000", 4); /* the real PIN stays here */
+  }
+  H.net.nrec = H.nbring;
+  if (H.net.local_players < H.nbring) H.net.local_players = H.nbring;
+  return 0;
+}
+
+/* Online, once the session is agreed: the image every machine boots from. */
+static void build_session_cmos(const NetSession* ns) {
+  static uint8_t img[CMOS_IMAGE_SIZE];
+  if (cmos_read_disk(img) != 0) return;
+  if (ns->have_adj) cmos_copy_adjustments(img, ns->adj);
+  int mine = 0;
+  for (int r = 0; r < ns->nrec; ++r) {
+    const int slot = cmos_insert_record(img, ns->rec[r]);
+    char name[7];
+    memcpy(name, ns->rec[r], 6);
+    name[6] = 0;
+    for (int i = 5; i >= 0 && name[i] == ' '; --i) name[i] = 0;
+    if ((ns->my_slots >> ns->rec_slot[r]) & 1) {
+      if (mine < H.nbring) H.bring_session[mine] = slot;
+      mine++;
+      fprintf(stderr, "online: your record %s is in this game: enter %s with PIN 0000\n", name, name);
+    } else fprintf(stderr, "online: %s brought the record %s\n", ns->names[ns->rec_slot[r]], name);
+  }
+  if (ns->have_adj || ns->nrec) cmos_write_disk(img);
+}
+
+/* While connecting or waiting for the other machines: keep the window responsive, show why. */
+static void net_pump(void) {
+  handle_events();
+  if (H.net_connecting && H.menu_request) { /* Esc while connecting: never mind, play offline */
+    H.menu_request = 0;
+    fprintf(stderr, "online: cancelled\n");
+    restart_with(NULL);
+  }
+  net_check_lost();
+  if (!H.window || !H.net_status[0]) return;
+  /* the game is held: show the last frame (or black before the first) with the status, ~30 Hz */
+  const uint64_t now = SDL_GetTicksNS();
+  if (now - H.net_present_ns < 33000000ull) return;
+  H.net_present_ns = now;
+  int ww, wh;
+  SDL_GetWindowSizeInPixels(H.window, &ww, &wh);
+  if (H.frame) {
+    int dx, dy, dw, dh;
+    frame_rect(ww, wh, &dx, &dy, &dw, &dh);
+    renderer_gl_present(ww, wh, dx, dy, dw, dh, g_settings.sharp_scaling);
+  } else {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glViewport(0, 0, ww, wh);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+  }
+  draw_net_overlay(ww, wh);
+  static unsigned presents;
+  if (H.dump_window && H.dump_dir && presents++ % 30 == 15) { /* tests: about one a second */
+    char path[1024];
+    snprintf(path, sizeof path, "%s/win_wait_%04u.png", H.dump_dir, presents / 30);
+    dump_window(path, ww, wh);
+  }
+  SDL_GL_SwapWindow(H.window);
+}
+static void net_status(const char* text) {
+  if (!strcmp(text, H.net_status)) return;
+  snprintf(H.net_status, sizeof H.net_status, "%s", text);
+  if (text[0]) fprintf(stderr, "online: %s\n", text);
+  if (H.window) update_title(H.aspect);
 }
 
 int main(int argc, char** argv) {
@@ -694,6 +1007,17 @@ int main(int argc, char** argv) {
     else if (ARG("--hash-log")) H.hash_path = next;
     else if (ARG("--hash-every")) H.hash_every = strtoull(next, NULL, 0);
     else if (ARG("--clock")) { clock_fixed = 1; clock_start = strtoll(next, NULL, 0); }
+    else if (!strcmp(a, "--host")) {
+      H.online = 1, H.net.hosting = 1;
+      if (next && next[0] >= '0' && next[0] <= '9') H.net.port = (uint16_t)atoi(next), ++i;
+    }
+    else if (ARG("--join")) H.online = 1, H.net.hosting = 0, H.net.join = next;
+    else if (ARG("--guests")) H.net.guests = atoi(next);
+    else if (ARG("--slot")) H.net.slot = atoi(next);
+    else if (ARG("--players")) H.net.local_players = atoi(next);
+    else if (ARG("--delay")) H.net.delay = atoi(next);
+    else if (ARG("--name")) snprintf(H.net.name, sizeof H.net.name, "%s", next);
+    else if (ARG("--bring")) { if (H.nbring < 4) H.bring[H.nbring++] = next; }
     else if (!strcmp(a, "--fullscreen")) { g_settings.fullscreen = 1; settings_override(SET_FULLSCREEN); }
     else if (!strcmp(a, "--vsync")) { g_settings.vsync = 1; settings_override(SET_VSYNC); }
     else if (!strcmp(a, "--no-sound")) no_sound = 1;
@@ -707,6 +1031,14 @@ int main(int argc, char** argv) {
   }
   if (!H.dump_every) H.dump_every = 1;
   if (H.record_path && H.replay_path) { fprintf(stderr, "--record and --replay can't be used together\n"); return 2; }
+  if (H.online) {
+    if (H.replay_path) { fprintf(stderr, "--replay can't be used online\n"); return 2; }
+    no_save = 1; /* every machine starts from the same state: the boot snapshot's */
+    if (!H.net.port) H.net.port = NETPLAY_DEFAULT_PORT;
+    if (!H.net.guests) H.net.guests = 1;
+    if (!H.net.local_players) H.net.local_players = 1;
+    if (!H.net.name[0]) snprintf(H.net.name, sizeof H.net.name, "%s", H.net.hosting ? "Host" : "Guest");
+  }
   ReplayHeader rh = {0};
   if (H.replay_path) {
     if (replay_play_open(H.replay_path, &rh) != 0) return 1;
@@ -715,9 +1047,10 @@ int main(int argc, char** argv) {
               rh.codegen, RECOMP_CODEGEN_REVISION);
     H.replaying = 1;
     H.have_dip = 1, H.dip = rh.dip;
-    H.lock_aspect = rh.aspect;
+    H.cull_aspect = rh.aspect;
     clock_fixed = 1, clock_start = rh.clock;
   }
+  H.dump_window = getenv("NBA_DUMP_WINDOW") != NULL;
   if (getenv("NBA_MENU_AT")) {
     H.menu_at = strtoull(getenv("NBA_MENU_AT"), NULL, 0);
     SDL_unsetenv_unsafe("NBA_MENU_AT"); /* not again after a restart from the menu */
@@ -762,17 +1095,24 @@ int main(int argc, char** argv) {
     g_boot.ram = ram, g_boot.regs = regs;
   }
   if (load_entry(&ctx, ram, regs) != 0) return 1;
+  /* online peers must run the same game: the boot snapshot, code revision and protocol */
+  H.net.build = state_hash(recomp_rdram, RECOMP_RAM_SIZE, (uint64_t)RECOMP_CODEGEN_REVISION << 32 | NETPLAY_PROTOCOL);
   apply_dip_switches();
   recomp_exec_started_hook = on_exec_started;
   recomp_exec_unknown_hook = reboot_to_game;
+  char dir[1200];
+  if (save_dir) {
+    const size_t n = strlen(save_dir);
+    snprintf(dir, sizeof dir, "%s%s", save_dir, n && (save_dir[n - 1] == '/' || save_dir[n - 1] == '\\') ? "" : "/");
+  } else snprintf(dir, sizeof dir, "%s", settings_dir());
+  if (H.online) {
+    /* our own save is only read (adjustments, --bring) and, at the end, given back our records */
+    snprintf(H.own_disk, sizeof H.own_disk, "%sdisk.bin", dir);
+    if (setup_online_save() != 0) return 1;
+  }
   if (no_save) sync_cmos_shadow(0); /* the NVRAM starts as the snapshot's CMOS copy */
   else {
     static char nv_path[1300];
-    char dir[1200];
-    if (save_dir) {
-      const size_t n = strlen(save_dir);
-      snprintf(dir, sizeof dir, "%s%s", save_dir, n && (save_dir[n - 1] == '/' || save_dir[n - 1] == '\\') ? "" : "/");
-    } else snprintf(dir, sizeof dir, "%s", settings_dir());
     snprintf(nv_path, sizeof nv_path, "%snvram.bin", dir);
     snprintf(H.disk_path, sizeof H.disk_path, "%sdisk.bin", dir);
     sync_cmos_shadow(nvram_init(nv_path));
@@ -786,15 +1126,6 @@ int main(int argc, char** argv) {
                       "differently (record and replay with --no-save, or the same --save-dir copy)\n",
               rh.nvram_hash == replay_nvram_hash() ? "same" : "differs", rh.disk_hash == ide_overlay_hash() ? "same" : "differs");
   }
-  if (H.record_path) {
-    if (!clock_fixed) clock_fixed = 1, clock_start = (int64_t)time(NULL);
-    rh.codegen = RECOMP_CODEGEN_REVISION;
-    rh.clock = clock_start;
-    rh.dip = ioasic_get_input(IOASIC_IN_DIP);
-    rh.nvram_hash = replay_nvram_hash();
-    rh.disk_hash = ide_overlay_hash();
-  }
-  if (clock_fixed) nvram_set_clock(1, clock_start);
   if (H.hash_path && hashlog_open(H.hash_path, H.hash_every) != 0) return 1;
 
   if (!SDL_Init(SDL_INIT_VIDEO | (no_sound ? 0 : SDL_INIT_AUDIO))) {
@@ -820,12 +1151,7 @@ int main(int argc, char** argv) {
     float scale;
     wanted_view(&H.aspect, &scale);
     if (renderer_gl_init(scale, H.aspect, on_frame, NULL) != 0) return 1;
-    if (H.record_path) { /* the widescreen patches change game data: keep this ratio for the whole run */
-      H.lock_aspect = rh.aspect = H.aspect;
-      if (replay_record_open(H.record_path, &rh) != 0) return 1;
-      H.recording = 1;
-    }
-    widescreen_patch(H.aspect);
+    widescreen_patch(cull_aspect());
     update_title(H.aspect);
     int w, h;
     renderer_gl_size(&w, &h);
@@ -844,6 +1170,47 @@ int main(int argc, char** argv) {
     else fprintf(stderr, "no audio: %s\n", SDL_GetError());
   }
   input_init();
+  if (H.online) {
+    /* agree on the session before the game runs: clock, DIP switches, culling aspect ratio */
+    H.net.aspect = H.aspect;
+    H.net.dip = ioasic_get_input(IOASIC_IN_DIP);
+    NetSession ns;
+    H.net_connecting = 1;
+    const int started = netplay_start(&H.net, &ns, net_pump, net_status);
+    H.net_connecting = 0;
+    if (started != 0) {
+      if (hidden) quit(1);
+      /* tell why, then carry on offline */
+      char why[300];
+      const int known = !strncmp(H.net_status, "No answer", 9) || !strncmp(H.net_status, "The host refused", 16);
+      snprintf(why, sizeof why, "Could not start the online game%s%s\n\nThe game starts offline instead.", known ? ": " : " (see the console for details).",
+               known ? H.net_status : "");
+      SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NBA Showtime", why, H.window);
+      restart_with(NULL);
+    }
+    H.net_was_active = 1;
+    H.have_dip = 1, H.dip = ns.dip;
+    ioasic_set_input(IOASIC_IN_DIP, ns.dip);
+    clock_fixed = 1, clock_start = ns.clock;
+    H.cull_aspect = ns.aspect;
+    widescreen_patch(cull_aspect());
+    build_session_cmos(&ns);
+    update_title(H.aspect);
+  }
+  if (H.record_path) {
+    /* the widescreen patches change what the game does: keep the culling ratio for the whole run */
+    if (H.cull_aspect <= 0) H.cull_aspect = H.aspect;
+    if (!clock_fixed) clock_fixed = 1, clock_start = (int64_t)time(NULL);
+    rh.codegen = RECOMP_CODEGEN_REVISION;
+    rh.clock = clock_start;
+    rh.dip = ioasic_get_input(IOASIC_IN_DIP);
+    rh.aspect = H.cull_aspect;
+    rh.nvram_hash = replay_nvram_hash();
+    rh.disk_hash = ide_overlay_hash();
+    if (replay_record_open(H.record_path, &rh) != 0) return 1;
+    H.recording = 1;
+  }
+  if (clock_fixed) nvram_set_clock(1, clock_start);
   vegas_vblank_hook = on_vblank;
   H.wall_base_ns = SDL_GetTicksNS();
   H.virt_base = g_vegas.cop0.cycles / 125e6;

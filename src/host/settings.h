@@ -30,6 +30,16 @@ typedef struct {
   int deadzone;       /* left stick dead zone, percent */
   SDL_Scancode keys[KB_PLAYERS][ACT_COUNT][KEY_SLOTS];
   uint32_t pad[ACT_COUNT]; /* bit masks of gamepad inputs (see PAD_LT); directions unused */
+  /* online play (the menu's Online page; see netplay.h) */
+  char net_name[16];
+  int net_port;       /* host: UDP port */
+  int net_guests;     /* host: other machines to wait for, 1-3 */
+  char net_address[64]; /* join: "host[:port]" */
+  int net_slot;       /* player slot wanted 1-4, 0 = any */
+  int net_delay;      /* input delay in vblanks, 0 = auto */
+  char net_bring[8];  /* initials of a player record to bring ("" = none) */
+  char net_pin[8];    /* its PIN: never saved */
+  int net_show_info;  /* corner label with the connection summary */
 } Settings;
 
 /* Settings that can also come from the command line: those values are used for this run only and

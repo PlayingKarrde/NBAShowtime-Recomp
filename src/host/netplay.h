@@ -1,0 +1,65 @@
+// Online play: delay-based lockstep over UDP (see netplay.c and docs/netplay.md).
+//
+// One machine hosts, the others join it. Every machine runs the whole game; only the cabinet
+// inputs travel. Each machine's controls drive the cabinet player slots it was given, with D
+// vblanks of input delay. Every machine runs vblank N only once the host has sent it everyone's
+// inputs for N, so all of them stay in the same state.
+#ifndef NBA_NETPLAY_H
+#define NBA_NETPLAY_H
+
+#include <stdint.h>
+
+#include "input.h"
+
+#define NETPLAY_DEFAULT_PORT 7650
+#define NETPLAY_PROTOCOL 1
+
+typedef struct {
+  int hosting;            /* 1 = host, 0 = join */
+  uint16_t port;          /* host: UDP port to listen on */
+  const char* join;       /* join: "host[:port]" */
+  int guests;             /* host: machines to wait for (1-3) */
+  int slot;               /* first cabinet slot wanted (1-4), 0 = any */
+  int local_players;      /* controllers on this machine that play (1-4) */
+  int delay;              /* input delay in vblanks, 0 = from the ping */
+  float aspect;           /* this machine's view aspect ratio */
+  uint16_t dip;           /* host: DIP switches for the session */
+  uint64_t build;         /* identifies the game build: peers must match */
+  char name[16];
+  /* player records this machine brings (76 bytes each, PIN already replaced), one per local
+     player in controller order; the host also brings its operator adjustments */
+  int nrec;
+  uint8_t rec[4][76];
+  int have_adj;
+  uint8_t adj[404];
+} NetConfig;
+
+typedef struct {
+  int64_t clock;          /* game clock at the start */
+  uint16_t dip;
+  float aspect;           /* culling aspect ratio: the widest view of all players */
+  int delay;
+  uint8_t my_slots;       /* bit n = cabinet slot n + 1 is played on this machine */
+  uint8_t human_slots;    /* slots played by anyone */
+  char names[4][16];
+  int have_adj;           /* the host's operator adjustments */
+  uint8_t adj[404];
+  int nrec;               /* everyone's records, each with the cabinet slot of its player */
+  uint8_t rec[4][76];
+  uint8_t rec_slot[4];
+} NetSession;
+
+typedef void (*NetPumpFn)(void);                /* keep the window alive while waiting */
+typedef void (*NetStatusFn)(const char* text);  /* show what netplay is waiting for ("" = nothing) */
+
+/* Connect and agree on a session; blocks. Returns 0 when the game can start. */
+int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStatusFn status);
+int netplay_active(void);
+/* At every vblank: `io` holds the local controls (cabinet players 1.. = this machine's
+   controllers) and comes back as every player's inputs for this vblank. Blocks until known. */
+void netplay_frame(uint64_t vblank, InputFrame* io);
+void netplay_idle(int paused);  /* call while the game is paused here (the menu) */
+void netplay_stop(void);        /* tell the others and close */
+const char* netplay_summary(void); /* "Online: P1 · 34 ms · delay 2" */
+
+#endif

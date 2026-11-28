@@ -9,6 +9,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <SDL3/SDL.h>
@@ -19,20 +20,22 @@
 #include "settings.h"
 #include "ui_gl.h"
 
-enum { PAGE_GAMEPLAY, PAGE_VIDEO, PAGE_AUDIO, PAGE_CONTROLS, PAGE_COUNT };
-enum { ROOT_RESUME, ROOT_GAMEPLAY, ROOT_VIDEO, ROOT_AUDIO, ROOT_CONTROLS, ROOT_QUIT, ROOT_COUNT };
+enum { PAGE_GAMEPLAY, PAGE_VIDEO, PAGE_AUDIO, PAGE_CONTROLS, PAGE_ONLINE, PAGE_COUNT };
+enum { ROOT_RESUME, ROOT_GAMEPLAY, ROOT_VIDEO, ROOT_AUDIO, ROOT_CONTROLS, ROOT_ONLINE, ROOT_QUIT, ROOT_COUNT };
 #define ROOT_FIRST_PAGE ROOT_GAMEPLAY
-#define ROOT_LAST_PAGE ROOT_CONTROLS
-static const char* const k_root_names[ROOT_COUNT] = {"RESUME", "GAMEPLAY", "GRAPHICS", "AUDIO", "CONTROLS", "QUIT GAME"};
-static const char* const k_page_names[PAGE_COUNT] = {"GAMEPLAY", "GRAPHICS", "AUDIO", "CONTROLS"};
+#define ROOT_LAST_PAGE ROOT_ONLINE
+static const char* const k_root_names[ROOT_COUNT] = {"RESUME", "GAMEPLAY", "GRAPHICS", "AUDIO", "CONTROLS", "ONLINE", "QUIT GAME"};
+static const char* const k_page_names[PAGE_COUNT] = {"GAMEPLAY", "GRAPHICS", "AUDIO", "CONTROLS", "ONLINE"};
 
-enum { R_FREE_PLAY, R_CABINET, R_RESTART, R_DISPLAY, R_ASPECT, R_RES, R_VSYNC, R_FILTER, R_VOLUME, R_MUTE_BG, R_DEVICE, R_BIND, R_DEADZONE, R_RESET };
-enum { K_CHOICE, K_TOGGLE, K_SLIDER, K_BIND, K_ACTION };
+enum { R_FREE_PLAY, R_CABINET, R_RESTART, R_DISPLAY, R_ASPECT, R_RES, R_VSYNC, R_FILTER, R_VOLUME, R_MUTE_BG, R_DEVICE, R_BIND, R_DEADZONE, R_RESET,
+       R_NET_NAME, R_NET_PORT, R_NET_GUESTS, R_NET_HOST, R_NET_ADDRESS, R_NET_JOIN, R_NET_SLOT, R_NET_DELAY, R_NET_BRING, R_NET_PIN,
+       R_NET_INFO, R_NET_STATUS, R_NET_LEAVE };
+enum { K_CHOICE, K_TOGGLE, K_SLIDER, K_BIND, K_ACTION, K_TEXT, K_INFO };
 typedef struct {
   int id, arg, kind;
 } Row;
 
-enum { NAV_NONE, NAV_UP, NAV_DOWN, NAV_LEFT, NAV_RIGHT, NAV_ACCEPT, NAV_BACK, NAV_PREV_TAB, NAV_NEXT_TAB, NAV_CLOSE };
+enum { NAV_NONE, NAV_UP, NAV_DOWN, NAV_LEFT, NAV_RIGHT, NAV_ACCEPT, NAV_BACK, NAV_PREV_TAB, NAV_NEXT_TAB, NAV_CLOSE, NAV_DELETE };
 enum { DEV_KB1, DEV_KB2, DEV_PADS, DEV_COUNT };
 
 enum { HIT_ROOT, HIT_ROW, HIT_VALUE, HIT_TAB, HIT_DLG, HIT_HINT };
@@ -83,6 +86,12 @@ static struct {
   float mx, my;
   int drag_row; /* slider being dragged with the mouse, -1 = none */
   int dirty;
+  /* text entry (K_TEXT rows): a copy of the value is edited, stored on Enter */
+  int editing, edit_pad; /* edit_pad: from a gamepad (D-pad changes the letter at the caret) */
+  char edit[64];
+  int caret;
+  double edit_t0;
+  float clip[4]; /* the row list's clip rectangle (window pixels) */
   float ox, oy, k; /* canvas -> window: x = ox + cx * k */
   int ww, wh;
 } M;
@@ -104,6 +113,12 @@ static void toast(const char* msg) {
 static int restart_pending(void) {
   return settings_dip_switches(&g_settings) != settings_dip_switches(&g_settings_at_boot);
 }
+
+static const char* online_summary(void) {
+  const char* s = M.host && M.host->online_summary ? M.host->online_summary() : NULL;
+  return s ? s : "";
+}
+static int online_now(void) { return online_summary()[0] != 0; }
 
 static int build_rows(int page, Row* r) {
   int n = 0;
@@ -130,6 +145,24 @@ static int build_rows(int page, Row* r) {
       if (M.device == DEV_PADS) r[n++] = (Row){R_DEADZONE, 0, K_SLIDER};
       r[n++] = (Row){R_RESET, 0, K_ACTION};
       break;
+    case PAGE_ONLINE:
+      if (online_now()) {
+        r[n++] = (Row){R_NET_STATUS, 0, K_INFO};
+        r[n++] = (Row){R_NET_LEAVE, 0, K_ACTION};
+      } else {
+        r[n++] = (Row){R_NET_NAME, 0, K_TEXT};
+        r[n++] = (Row){R_NET_PORT, 0, K_TEXT};
+        r[n++] = (Row){R_NET_GUESTS, 0, K_CHOICE};
+        r[n++] = (Row){R_NET_HOST, 0, K_ACTION};
+        r[n++] = (Row){R_NET_ADDRESS, 0, K_TEXT};
+        r[n++] = (Row){R_NET_JOIN, 0, K_ACTION};
+        r[n++] = (Row){R_NET_SLOT, 0, K_CHOICE};
+        r[n++] = (Row){R_NET_DELAY, 0, K_CHOICE};
+        r[n++] = (Row){R_NET_BRING, 0, K_TEXT};
+        r[n++] = (Row){R_NET_PIN, 0, K_TEXT};
+      }
+      r[n++] = (Row){R_NET_INFO, 0, K_TOGGLE};
+      break;
   }
   return n;
 }
@@ -150,6 +183,19 @@ static const char* row_label(const Row* r) {
     case R_BIND: return k_act_names[r->arg];
     case R_DEADZONE: return "Stick Dead Zone";
     case R_RESET: return "Reset Controls to Default";
+    case R_NET_NAME: return "Your Name";
+    case R_NET_PORT: return "Host Port";
+    case R_NET_GUESTS: return "Wait For";
+    case R_NET_HOST: return "Host Game";
+    case R_NET_ADDRESS: return "Host Address";
+    case R_NET_JOIN: return "Join Game";
+    case R_NET_SLOT: return "Your Player Slot";
+    case R_NET_DELAY: return "Input Delay";
+    case R_NET_BRING: return "Bring Player Record";
+    case R_NET_PIN: return "Record PIN";
+    case R_NET_INFO: return "Show Connection Info";
+    case R_NET_STATUS: return "Connection";
+    case R_NET_LEAVE: return "Leave Online Game";
   }
   return "";
 }
@@ -183,6 +229,32 @@ static const char* row_help(const Row* r) {
                                   : "Press Enter, then the key to use. Esc cancels, Backspace clears.";
     case R_DEADZONE: return "How far the left stick must move before it counts. Raise it if a worn stick drifts.";
     case R_RESET: return "Restore the default keys and buttons for every player.";
+    case R_NET_NAME:
+    case R_NET_PORT:
+    case R_NET_ADDRESS:
+    case R_NET_BRING:
+    case R_NET_PIN: {
+      static char buf[320];
+      const char* what = r->id == R_NET_NAME ? "Shown to the other players."
+                       : r->id == R_NET_PORT ? "The UDP port to host on (7650 by default); over the internet, forward it to this machine on your router."
+                       : r->id == R_NET_ADDRESS ? "The host's address, with its port if not 7650: 192.168.1.20 or example.com:7651."
+                       : r->id == R_NET_BRING ? "Optional: the initials of one of your saved player records. Enter it in the game with PIN 0000; its new stats come back to your save."
+                                              : "Only needed when several of your records have these initials. Never saved.";
+      if (M.editing)
+        snprintf(buf, sizeof buf, "%s %s", what, M.edit_pad ? "D-pad: change the letter and move. A: done, B: cancel, X: delete." : "Enter: done, Esc: cancel, Ctrl+V: paste.");
+      else snprintf(buf, sizeof buf, "%s", what);
+      return buf;
+    }
+    case R_NET_GUESTS: return "How many other machines must join before the game starts (up to 3; each can have several players).";
+    case R_NET_HOST: return "Restart as the host and wait for the others to join. Any game in progress will be lost.";
+    case R_NET_JOIN: return "Restart and join the host at the address above. Any game in progress will be lost.";
+    case R_NET_SLOT: return "The cabinet player slot you want. Any takes the first free one; the host settles clashes.";
+    case R_NET_DELAY:
+      return "Vblanks of input delay (about 17.5 ms each). Auto picks it from the ping; raise it if the game stutters. "
+             "The host's setting is used.";
+    case R_NET_INFO: return "While online, show your player slot, ping and input delay in the corner of the screen.";
+    case R_NET_STATUS: return "You are in an online game. Every machine pauses while one of them has this menu open.";
+    case R_NET_LEAVE: return "Restart offline. The other players carry on without you.";
   }
   return "";
 }
@@ -302,13 +374,30 @@ static void choice_value(const Row* r, char* out, size_t n, int* index, int* cou
       *count = DEV_COUNT;
       break;
     }
+    case R_NET_GUESTS:
+      snprintf(out, n, "%d Other Machine%s", g_settings.net_guests, g_settings.net_guests == 1 ? "" : "s");
+      *index = g_settings.net_guests - 1;
+      *count = 3;
+      break;
+    case R_NET_SLOT:
+      if (g_settings.net_slot) snprintf(out, n, "Player %d", g_settings.net_slot);
+      else snprintf(out, n, "Any");
+      *index = g_settings.net_slot;
+      *count = 5;
+      break;
+    case R_NET_DELAY:
+      if (g_settings.net_delay) snprintf(out, n, "%d  (%d ms)", g_settings.net_delay, (int)lroundf(g_settings.net_delay * 1000.0f / 57.0f));
+      else snprintf(out, n, "Auto");
+      *index = g_settings.net_delay;
+      *count = 11;
+      break;
     default: out[0] = 0;
   }
 }
 
 static int* toggle_ptr(const Row* r) {
   return r->id == R_VSYNC ? &g_settings.vsync : r->id == R_MUTE_BG ? &g_settings.mute_unfocused
-         : r->id == R_FREE_PLAY ? &g_settings.free_play : NULL;
+         : r->id == R_FREE_PLAY ? &g_settings.free_play : r->id == R_NET_INFO ? &g_settings.net_show_info : NULL;
 }
 
 static int slider_value(const Row* r, int* lo, int* hi, int* step) {
@@ -335,6 +424,11 @@ static void set_slider(const Row* r, int v) {
 
 /* Change a choice / toggle / slider by one step; wrap: cycle past the ends (Enter / A). */
 static void change(const Row* r, int dir, int wrap) {
+  if (r->id == R_NET_PORT) { /* also typed in, but a gamepad can step it */
+    const int p = g_settings.net_port + dir;
+    if (p >= 1 && p <= 65535) { g_settings.net_port = p; M.dirty = 1; }
+    return;
+  }
   if (r->kind == K_TOGGLE) {
     int* p = toggle_ptr(r);
     *p = !*p;
@@ -383,6 +477,9 @@ static void change(const Row* r, int dir, int wrap) {
     case R_DEVICE:
       M.device = j;
       return; /* not a setting */
+    case R_NET_GUESTS: g_settings.net_guests = j + 1; break;
+    case R_NET_SLOT: g_settings.net_slot = j; break;
+    case R_NET_DELAY: g_settings.net_delay = j; break;
   }
   M.dirty = 1;
 }
@@ -418,6 +515,168 @@ static void bind_pad(int act, int bit) {
   M.dirty = 1;
 }
 
+/* ---- text entry ---- */
+static void nav(int n);
+static Row current_row(void);
+static void close_menu(void);
+
+typedef struct {
+  char* value;       /* the setting (NULL: the port, a number) */
+  int max;           /* characters */
+  int digits, upper, spaces;
+  const char* pad_chars; /* what the D-pad cycles through */
+} TextField;
+
+static TextField text_field(int id) {
+  static const char k_letters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  static const char k_digits[] = "0123456789";
+  switch (id) {
+    case R_NET_NAME: return (TextField){g_settings.net_name, 15, 0, 0, 1, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 -_."};
+    case R_NET_PORT: return (TextField){NULL, 5, 1, 0, 0, k_digits};
+    case R_NET_ADDRESS: return (TextField){g_settings.net_address, 63, 0, 0, 0, "0123456789.:abcdefghijklmnopqrstuvwxyz-[]"};
+    case R_NET_BRING: return (TextField){g_settings.net_bring, 6, 0, 1, 0, k_letters};
+    case R_NET_PIN: return (TextField){g_settings.net_pin, 4, 1, 0, 0, k_digits};
+  }
+  return (TextField){NULL, 0, 0, 0, 0, ""};
+}
+
+/* The text a text row shows (not while it is being edited). */
+static void text_value(int id, char* out, size_t n) {
+  const TextField f = text_field(id);
+  if (id == R_NET_PORT) snprintf(out, n, "%d", g_settings.net_port);
+  else snprintf(out, n, "%s", f.value ? f.value : "");
+}
+
+static void edit_begin(const Row* r, int pad) {
+  M.editing = 1;
+  M.edit_pad = pad;
+  M.edit_t0 = M.now;
+  text_value(r->id, M.edit, sizeof M.edit);
+  M.caret = (int)strlen(M.edit);
+  if (pad && M.caret > 0) M.caret--; /* on the last letter, ready to change it */
+  SDL_StartTextInput(M.host->window);
+}
+
+static void edit_end(int commit) {
+  if (!M.editing) return;
+  M.editing = 0;
+  SDL_StopTextInput(M.host->window);
+  if (!commit) return;
+  Row rows[MAX_ROWS];
+  const int nr = build_rows(M.page, rows);
+  if (M.row_sel >= nr || rows[M.row_sel].kind != K_TEXT) return;
+  const int id = rows[M.row_sel].id;
+  const TextField f = text_field(id);
+  /* no spaces at the ends */
+  int a = 0, b = (int)strlen(M.edit);
+  while (M.edit[a] == ' ') ++a;
+  while (b > a && M.edit[b - 1] == ' ') --b;
+  char v[64];
+  snprintf(v, sizeof v, "%.*s", b - a, M.edit + a);
+  if (id == R_NET_PORT) {
+    const long p = strtol(v, NULL, 10);
+    if (p < 1 || p > 65535) { toast("Ports go from 1 to 65535"); return; }
+    g_settings.net_port = (int)p;
+  } else if (id == R_NET_NAME && !v[0]) snprintf(f.value, 16, "Player");
+  else snprintf(f.value, (size_t)f.max + 1, "%s", v);
+  if (id != R_NET_PIN) M.dirty = 1;
+}
+
+static int edit_accepts(const TextField* f, char c) {
+  if (c < 32 || c > 126) return 0;
+  if (f->digits) return c >= '0' && c <= '9';
+  if (c == ' ') return f->spaces;
+  return 1;
+}
+
+static void edit_insert(const char* s) {
+  const Row r = current_row();
+  const TextField f = text_field(r.id);
+  for (; *s && *s != '\n' && *s != '\r'; ++s) {
+    char c = *s;
+    if (c == '\t') c = ' ';
+    if (!edit_accepts(&f, c)) continue; /* also skips UTF-8 beyond ASCII */
+    if (f.upper && c >= 'a' && c <= 'z') c = (char)(c - 32);
+    const int len = (int)strlen(M.edit);
+    if (len >= f.max) { toast("That's as long as it gets"); break; }
+    memmove(M.edit + M.caret + 1, M.edit + M.caret, (size_t)(len - M.caret + 1));
+    M.edit[M.caret++] = c;
+  }
+  M.edit_t0 = M.now;
+}
+
+static void edit_delete(int before) {
+  const int len = (int)strlen(M.edit);
+  const int at = before ? M.caret - 1 : M.caret;
+  if (at < 0 || at >= len) return;
+  memmove(M.edit + at, M.edit + at + 1, (size_t)(len - at));
+  M.caret = at;
+  M.edit_t0 = M.now;
+}
+
+static void edit_paste(void) {
+  char* clip = SDL_GetClipboardText();
+  if (clip) edit_insert(clip);
+  SDL_free(clip);
+}
+
+/* Gamepad editing: up / down change the letter at the caret, left / right move it. */
+static void edit_nav(int n) {
+  const Row r = current_row();
+  const TextField f = text_field(r.id);
+  const int len = (int)strlen(M.edit), nc = (int)strlen(f.pad_chars);
+  switch (n) {
+    case NAV_UP:
+    case NAV_DOWN: {
+      if (M.caret >= len) { /* past the end: a new letter */
+        if (len >= f.max) return;
+        M.edit[len] = f.pad_chars[n == NAV_UP ? 0 : nc - 1];
+        M.edit[len + 1] = 0;
+        break;
+      }
+      const char* at = strchr(f.pad_chars, M.edit[M.caret]);
+      int i = at ? (int)(at - f.pad_chars) : -1;
+      i = n == NAV_UP ? (i + 1) % nc : (i <= 0 ? nc - 1 : i - 1);
+      M.edit[M.caret] = f.pad_chars[i];
+      break;
+    }
+    case NAV_LEFT: if (M.caret > 0) M.caret--; break;
+    case NAV_RIGHT: if (M.caret < len && (M.caret + 1 < len || len < f.max)) M.caret++; break;
+    case NAV_DELETE: edit_delete(M.caret >= len); break;
+    case NAV_ACCEPT: edit_end(1); break;
+    case NAV_BACK: edit_end(0); break;
+    case NAV_CLOSE: edit_end(1); close_menu(); break;
+    default: break;
+  }
+  M.edit_t0 = M.now;
+}
+
+/* Keyboard while editing. */
+static void edit_key(const SDL_KeyboardEvent* k) {
+  const int ctrl = (k->mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
+  M.edit_pad = 0;
+  switch (k->key) {
+    case SDLK_RETURN: case SDLK_KP_ENTER: if (!k->repeat) edit_end(1); break;
+    case SDLK_ESCAPE: if (!k->repeat) edit_end(0); break;
+    case SDLK_TAB: edit_end(1); break;
+    case SDLK_UP: edit_end(1); nav(NAV_UP); break;
+    case SDLK_DOWN: edit_end(1); nav(NAV_DOWN); break;
+    case SDLK_BACKSPACE:
+      if (ctrl) { memmove(M.edit, M.edit + M.caret, strlen(M.edit + M.caret) + 1); M.caret = 0; }
+      else edit_delete(1);
+      break;
+    case SDLK_DELETE: edit_delete(0); break;
+    case SDLK_LEFT: if (M.caret > 0) M.caret--; break;
+    case SDLK_RIGHT: if (M.caret < (int)strlen(M.edit)) M.caret++; break;
+    case SDLK_HOME: M.caret = 0; break;
+    case SDLK_END: M.caret = (int)strlen(M.edit); break;
+    case SDLK_V: if (ctrl) edit_paste(); break;
+    case SDLK_INSERT: if (k->mod & SDL_KMOD_SHIFT) edit_paste(); break;
+    default: break;
+  }
+  M.edit_t0 = M.now;
+}
+
 static void activate(const Row* r) {
   switch (r->kind) {
     case K_CHOICE: change(r, 1, 1); break;
@@ -426,6 +685,7 @@ static void activate(const Row* r) {
       M.capturing = 1;
       M.capture_t0 = M.now;
       break;
+    case K_TEXT: edit_begin(r, M.used_pad); break;
     case K_ACTION:
       if (r->id == R_RESTART) {
         settings_save();
@@ -436,6 +696,12 @@ static void activate(const Row* r) {
         g_settings.deadzone = 20;
         M.dirty = 1;
         toast("Controls reset to defaults");
+      }
+      if ((r->id == R_NET_HOST || r->id == R_NET_JOIN || r->id == R_NET_LEAVE) && M.host->online) {
+        if (r->id == R_NET_JOIN && !g_settings.net_address[0]) { toast("Type in the host's address first"); break; }
+        if (!g_settings.net_name[0]) snprintf(g_settings.net_name, sizeof g_settings.net_name, "Player");
+        settings_save();
+        M.host->online(r->id == R_NET_HOST ? MENU_ONLINE_HOST : r->id == R_NET_JOIN ? MENU_ONLINE_JOIN : MENU_ONLINE_LEAVE);
       }
       break;
     default: break;
@@ -449,6 +715,7 @@ static void quit_game(void) {
 }
 
 static void close_menu(void) {
+  edit_end(1);
   M.closing = 1;
   M.capturing = 0;
 }
@@ -461,6 +728,7 @@ static void open_page(int page, int dir) {
 
 static void nav(int n) {
   if (n == NAV_NONE || M.closing) return;
+  if (M.editing) { edit_nav(n); return; }
   if (M.quit_dialog) {
     if (n == NAV_LEFT || n == NAV_RIGHT || n == NAV_UP || n == NAV_DOWN) M.dlg_sel ^= 1;
     else if (n == NAV_ACCEPT) { if (M.dlg_sel) quit_game(); else M.quit_dialog = 0; }
@@ -633,7 +901,7 @@ static void mouse_move(float x, float y) {
   M.mx = x;
   M.my = y;
   if (M.drag_row >= 0) { slider_from_mouse(M.drag_row, x); return; }
-  if (M.capturing) return;
+  if (M.capturing || M.editing) return;
   const Hit* h = hit_at(x, y);
   if (!h) return;
   if (M.quit_dialog) { if (h->kind == HIT_DLG) M.dlg_sel = h->index; return; }
@@ -653,6 +921,11 @@ static void mouse_move(float x, float y) {
 static void mouse_click(float x, float y) {
   if (M.capturing) { M.capturing = 0; return; }
   const Hit* h = hit_at(x, y);
+  if (M.editing) { /* a click on the field keeps editing, anywhere else is done */
+    if (h && (h->kind == HIT_ROW || h->kind == HIT_VALUE) && h->index == M.row_sel) return;
+    if (h && h->kind == HIT_HINT) { nav(h->index); return; }
+    edit_end(1);
+  }
   if (!h) return;
   if (M.quit_dialog) {
     if (h->kind == HIT_DLG) { M.dlg_sel = h->index; nav(NAV_ACCEPT); }
@@ -956,6 +1229,71 @@ static void draw_binding(const Row* r, int sel, float xr, float cy, float alpha)
   if (!any) draw_label(23, C_DIM, alpha, xr, cy, UI_ALIGN_RIGHT, "Unbound");
 }
 
+/* A text entry box: the value (or a dim placeholder), a blinking caret while editing. */
+static void draw_textfield(const Row* r, int sel, float xl, float xr, float cy, float alpha, int row_index) {
+  const int editing = sel && M.editing;
+  const float h = 38, x0 = xl, w = xr - xl, pad = 14, px = 22;
+  UiBox box = {ui_alpha(0xFF0A1024u, alpha), ui_alpha(0xFF141C36u, alpha), ui_alpha(editing ? C_GOLD : sel ? 0xFFB8C6E4u : 0xFF4A5674u, alpha),
+               S(7), S(editing ? 2.0f : 1.4f), 0, 0, 0};
+  ui_box(X(x0), Y(cy - h * 0.5f), S(w), S(h), &box);
+  add_hit(X(x0), Y(cy - 24), S(w), S(48), HIT_VALUE, row_index);
+  char v[64];
+  if (editing) snprintf(v, sizeof v, "%s", M.edit);
+  else text_value(r->id, v, sizeof v);
+  const int masked = r->id == R_NET_PIN;
+  if (masked) /* the letter being changed with the D-pad stays visible */
+    for (int i = 0; v[i]; ++i)
+      if (!(editing && M.edit_pad && i == M.caret)) v[i] = '*';
+  const int caret = editing ? M.caret : (int)strlen(v);
+  /* scroll long text so the caret stays in view */
+  char head[64];
+  snprintf(head, sizeof head, "%.*s", caret, v);
+  const float inner = w - 2 * pad;
+  const float caret_x = ui_text_width(UI_FONT_BODY, S(px), head) / M.k;
+  const float shift = caret_x > inner - 4 ? caret_x - (inner - 4) : 0;
+  const float tx = x0 + pad - shift;
+  { /* the box, within the row list's clip */
+    const float c0 = fmaxf(X(x0 + 4), M.clip[0]), c1 = fminf(X(x0 + w - 4), M.clip[0] + M.clip[2]);
+    const float r0 = fmaxf(Y(cy - h * 0.5f), M.clip[1]), r1 = fminf(Y(cy + h * 0.5f), M.clip[1] + M.clip[3]);
+    if (c1 <= c0 || r1 <= r0) { ui_clip(M.clip[0], M.clip[1], M.clip[2], M.clip[3]); return; }
+    ui_clip(c0, r0, c1 - c0, r1 - r0);
+  }
+  if (v[0]) draw_text(UI_FONT_BODY, px, ui_alpha(C_WHITE, alpha), tx, cy, UI_ALIGN_LEFT, v);
+  else if (!editing) {
+    const char* ph = r->id == R_NET_ADDRESS ? "e.g. 192.168.1.20:7650" : "None";
+    draw_text(UI_FONT_BODY, px, ui_alpha(C_DIM, alpha * 0.8f), tx, cy, UI_ALIGN_LEFT, ph);
+  }
+  if (editing) {
+    const float cx = tx + caret_x;
+    if (M.edit_pad) { /* the letter the D-pad changes */
+      char one[2] = {v[caret] ? v[caret] : ' ', 0};
+      const float cw = v[caret] ? ui_text_width(UI_FONT_BODY, S(px), one) / M.k : 10;
+      ui_fill(X(cx - 1), Y(cy + 12), S(cw + 2), S(3), ui_alpha(C_GOLD, alpha));
+      ui_triangle(X(cx + cw * 0.5f), Y(cy - 15), S(9), S(5), UI_DIR_UP, ui_alpha(C_GOLD, alpha));
+    } else if (fmod(M.now - M.edit_t0, 1.0) < 0.6) {
+      ui_fill(X(cx + 1), Y(cy - 12), S(2), S(24), ui_alpha(C_GOLD, alpha));
+    }
+  }
+  ui_clip(M.clip[0], M.clip[1], M.clip[2], M.clip[3]);
+}
+
+/* A value that can't be changed here, right-aligned. */
+static void draw_info(const Row* r, float xr, float cy, float alpha) {
+  const char* v = r->id == R_NET_STATUS ? online_summary() : "";
+  if (!strncmp(v, "Online: ", 8)) v += 8;
+  draw_label(24, C_TEXT, alpha, xr, cy, UI_ALIGN_RIGHT, v);
+}
+
+static const char* action_prompt(const Row* r) {
+  switch (r->id) {
+    case R_RESTART: return "PRESS TO RESTART";
+    case R_NET_HOST: return "PRESS TO HOST";
+    case R_NET_JOIN: return "PRESS TO JOIN";
+    case R_NET_LEAVE: return "PRESS TO LEAVE";
+    default: return "PRESS TO RESET";
+  }
+}
+
 static void draw_panel(float slide) {
   const float a = M.fade * M.panel_a;
   if (a <= 0.002f) return;
@@ -965,18 +1303,25 @@ static void draw_panel(float slide) {
   ui_box(X(px), Y(py), S(pw), S(ph), &body);
   /* tabs */
   const float tab_y = py + 36;
-  float tx = px + 74;
+  /* the tabs share the space between the Q / E keycaps */
+  float tab_px = 27, tabs_w = 0;
+  for (int i = 0; i < PAGE_COUNT; ++i) tabs_w += ui_text_width(UI_FONT_DISPLAY, S(tab_px), k_page_names[i]) / M.k;
+  const float room = pw - 2 * 70;
+  float gap = (room - tabs_w) / (PAGE_COUNT - 1);
+  if (gap > 40) gap = 40;
+  if (gap < 18) { tab_px *= (room - 18 * (PAGE_COUNT - 1)) / tabs_w; gap = 18; tabs_w = room - 18 * (PAGE_COUNT - 1); }
+  float tx = px + pw * 0.5f - (tabs_w + gap * (PAGE_COUNT - 1)) * 0.5f;
   for (int i = 0; i < PAGE_COUNT; ++i) {
     const int cur = i == M.page;
-    UiText t = text_style(UI_FONT_DISPLAY, 27, ui_alpha(cur ? C_WHITE : 0xFF8090B4u, a));
+    UiText t = text_style(UI_FONT_DISPLAY, tab_px, ui_alpha(cur ? C_WHITE : 0xFF8090B4u, a));
     if (cur) { t.style = UI_TEXT_GOLD; t.outline = S(1.5f); t.outline_col = ui_alpha(0xFF2A1400u, a); }
     const float w = ui_text(&t, X(tx), Y(tab_y), UI_ALIGN_LEFT, k_page_names[i]) / M.k;
     if (cur) {
       UiBox ul = {ui_alpha(0xFFFFE070u, a), ui_alpha(0xFFE0A010u, a), 0, S(2), 0, 1.0f, 0, 0};
       ui_box(X(tx), Y(tab_y + 19), S(w), S(4), &ul);
     }
-    add_hit(X(tx - 10), Y(py + 8), S(w + 20), S(56), HIT_TAB, i);
-    tx += w + 40;
+    add_hit(X(tx - gap * 0.5f), Y(py + 8), S(w + gap), S(56), HIT_TAB, i);
+    tx += w + gap;
   }
   if (M.in_page) {
     if (M.used_pad) {
@@ -1002,7 +1347,8 @@ static void draw_panel(float slide) {
   M.scroll = want;
   const float ca = a * (1.0f - fabsf(M.slide));
   const float cx_off = M.slide * 40;
-  ui_clip(X(px + 4), Y(list_y), S(pw - 8), S(list_h));
+  M.clip[0] = X(px + 4), M.clip[1] = Y(list_y), M.clip[2] = S(pw - 8), M.clip[3] = S(list_h);
+  ui_clip(M.clip[0], M.clip[1], M.clip[2], M.clip[3]);
   if (M.in_page) {
     UiBox hb = {ui_alpha(C_BLUE_HI, ca), ui_alpha(C_BLUE_LO, ca), ui_alpha(0xFFFFFFFFu, ca), S(8), S(1.6f), 0.18f, 0.75f, 1};
     ui_box(X(px + 20 + cx_off), Y(list_y + M.row_y - M.scroll - row_h * 0.5f + 3), S(pw - 40), S(row_h - 6), &hb);
@@ -1020,8 +1366,10 @@ static void draw_panel(float slide) {
       case K_TOGGLE: draw_toggle(r, xr + cx_off, cy, ra, i); break;
       case K_SLIDER: draw_slider(r, xl + cx_off, xr + cx_off, cy, ra, i); break;
       case K_BIND: draw_binding(r, sel, xr + cx_off, cy, ra); break;
+      case K_TEXT: draw_textfield(r, sel, xl + cx_off, xr + cx_off, cy, ra, i); break;
+      case K_INFO: draw_info(r, xr + cx_off, cy, ra); break;
       case K_ACTION:
-        if (sel) draw_label(22, C_GOLD, ra, xr + cx_off, cy, UI_ALIGN_RIGHT, r->id == R_RESTART ? "PRESS TO RESTART" : "PRESS TO RESET");
+        if (sel) draw_label(22, C_GOLD, ra, xr + cx_off, cy, UI_ALIGN_RIGHT, action_prompt(r));
         else if (r->id == R_RESTART) draw_label(22, C_GOLD, ra, xr + cx_off, cy, UI_ALIGN_RIGHT, "RESTART REQUIRED");
         break;
     }
@@ -1053,6 +1401,10 @@ static void draw_hints(void) {
   if (M.capturing) {
     if (M.device == DEV_PADS) h[n++] = (Hint){NAV_BACK, "Cancel (Esc)"};
     else { h[n++] = (Hint){NAV_BACK, "Cancel"}; }
+  } else if (M.editing) {
+    if (M.edit_pad) { h[n++] = (Hint){NAV_UP, "Letter"}; h[n++] = (Hint){NAV_DELETE, "Delete"}; }
+    h[n++] = (Hint){NAV_ACCEPT, "Done"};
+    h[n++] = (Hint){NAV_BACK, "Cancel"};
   } else if (M.quit_dialog) {
     h[n++] = (Hint){NAV_ACCEPT, "Confirm"};
     h[n++] = (Hint){NAV_BACK, "Cancel"};
@@ -1064,7 +1416,9 @@ static void draw_hints(void) {
     const Row r = current_row();
     h[n++] = (Hint){NAV_UP, "Navigate"};
     if (r.kind == K_CHOICE || r.kind == K_SLIDER || r.kind == K_TOGGLE) h[n++] = (Hint){NAV_LEFT, "Change"};
+    if (r.id == R_NET_PORT) h[n++] = (Hint){NAV_LEFT, "Change"};
     if (r.kind == K_BIND) h[n++] = (Hint){NAV_ACCEPT, "Rebind"};
+    else if (r.kind == K_TEXT) h[n++] = (Hint){NAV_ACCEPT, "Edit"};
     else if (r.kind == K_ACTION) h[n++] = (Hint){NAV_ACCEPT, "Select"};
     h[n++] = (Hint){NAV_BACK, "Back"};
   }
@@ -1081,9 +1435,10 @@ static void draw_hints(void) {
         case NAV_LEFT: dpad_glyph(x - gh * 0.5f, cy, gh * 0.9f, a); break;
         case NAV_ACCEPT: pad_glyph(SDL_GAMEPAD_BUTTON_SOUTH, x - gh * 0.5f, cy, gh, a); break;
         case NAV_BACK: pad_glyph(SDL_GAMEPAD_BUTTON_EAST, x - gh * 0.5f, cy, gh, a); break;
+        case NAV_DELETE: pad_glyph(SDL_GAMEPAD_BUTTON_WEST, x - gh * 0.5f, cy, gh, a); break;
       }
     } else {
-      const char* key = h[i].nav == NAV_ACCEPT ? "Enter" : h[i].nav == NAV_BACK ? "Esc" : NULL;
+      const char* key = h[i].nav == NAV_ACCEPT ? "Enter" : h[i].nav == NAV_BACK ? "Esc" : h[i].nav == NAV_DELETE ? "Bksp" : NULL;
       if (key) keycap(x, cy, gh, key, a, 1, &gw);
       else { /* arrow keys */
         const float s = gh * 0.8f;
@@ -1160,10 +1515,72 @@ static void draw(const float rect[4]) {
   draw_toast();
 }
 
+/* ---- online status over the game (outside the menu) ---- */
+void menu_draw_overlay(int ww, int wh, const char* banner, const char* hint, const char* corner) {
+  const int have_banner = banner && banner[0], have_corner = corner && corner[0];
+  if ((!have_banner && !have_corner) || ww <= 0 || wh <= 0 || ui_init() != 0) return;
+  /* the menu's 1280x720 canvas, fitted to the window */
+  M.ww = ww, M.wh = wh;
+  M.k = fminf(ww / 1280.0f, wh / 720.0f);
+  M.ox = (ww - 1280.0f * M.k) * 0.5f;
+  M.oy = (wh - 720.0f * M.k) * 0.5f;
+  const double now = SDL_GetTicksNS() / 1e9;
+  ui_begin(ww, wh);
+  if (have_corner) { /* top right of the window, small and quiet */
+    const float px = 17, tw = ui_text_width(UI_FONT_BODY, S(px), corner) / M.k, h = 30;
+    const float w = tw + 26, x = (ww - S(18)) / M.k - w, y = 16;
+    UiBox b = {0x9A0A1430u, 0x9A040A1Cu, 0x40FFFFFFu, S(h * 0.5f), S(1.2f), 0, 0, 0};
+    ui_box(x * M.k, y * M.k, S(w), S(h), &b);
+    UiText t = text_style(UI_FONT_BODY, px, 0xD8E6ECFAu);
+    ui_text(&t, (x + w * 0.5f) * M.k, (y + h * 0.5f) * M.k, UI_ALIGN_CENTER, corner);
+  }
+  if (have_banner) {
+    const int waiting = hint != NULL; /* waiting for the others: the game is held, centre stage */
+    if (waiting) ui_fill(0, 0, (float)ww, (float)wh, 0x90000008u);
+    const float tpx = 30, tw = ui_text_width(UI_FONT_DISPLAY, S(tpx), banner) / M.k;
+    const float w = fmaxf(tw + 96, 540), h = waiting ? (hint[0] ? 196 : 146) : 112;
+    const float x = 640 - w * 0.5f, y = waiting ? 360 - h * 0.5f : 70;
+    UiBox body = {0xF41A2A5Cu, 0xF8070C22u, 0xFFFFFFFFu, S(18), S(2.5f), 0, 0, 1};
+    ui_box(X(x), Y(y), S(w), S(h), &body);
+    /* heading with the red / white / blue stripe */
+    UiText head = text_style(UI_FONT_DISPLAY, 22, C_WHITE);
+    head.style = UI_TEXT_GOLD;
+    head.outline = S(1.5f);
+    head.outline_col = 0xFF3A1A00u;
+    ui_text(&head, X(640), Y(y + 30), UI_ALIGN_CENTER, "ONLINE");
+    const float sy = y + 46, sw = 54;
+    UiBox blue = {0xFF2F62F0u, 0xFF1A3CB0u, 0, 0, 0, 1.0f, 0, 0};
+    UiBox white = {0xFFFFFFFFu, 0xFFD0D6E4u, 0, 0, 0, 1.0f, 0, 0};
+    UiBox red = {0xFFE8343Au, 0xFFA81820u, 0, 0, 0, 1.0f, 0, 0};
+    ui_box(X(640 - sw - 16), Y(sy), S(sw), S(4), &blue);
+    ui_box(X(640 - 8), Y(sy), S(16), S(4), &white);
+    ui_box(X(640 + 16), Y(sy), S(sw), S(4), &red);
+    draw_label(tpx, C_WHITE, 1.0f, 640, y + 80, UI_ALIGN_CENTER, banner);
+    if (waiting) {
+      /* three pulsing dots: still alive */
+      for (int i = 0; i < 3; ++i) {
+        const float p = 0.5f + 0.5f * sinf((float)(now * 5.0 - i * 0.9));
+        const float r = 4.5f + 1.5f * p;
+        UiBox dot = {ui_alpha(C_GOLD, 0.35f + 0.65f * p), ui_alpha(0xFFE0A010u, 0.35f + 0.65f * p), 0, S(r), 0, 0, 0, 0};
+        ui_box(X(640 + (i - 1) * 22 - r), Y(y + 116 - r), S(2 * r), S(2 * r), &dot);
+      }
+      if (hint[0]) {
+        float kw;
+        const float hw = ui_text_width(UI_FONT_BODY, S(21), hint) / M.k;
+        const float kx = 640 - (hw + 10 + 46) * 0.5f;
+        keycap(kx, y + h - 36, 30, "Esc", 1.0f, 0, &kw);
+        draw_text(UI_FONT_BODY, 21, 0xFFE0E6F2u, kx + kw + 10, y + h - 36, UI_ALIGN_LEFT, hint);
+      }
+    }
+  }
+  ui_end();
+}
+
 /* ---- test script ----
    NBA_MENU_SCRIPT="Down Return shot ..." drives the menu for tests: every 0.4 s one token, either
    an SDL key name (pressed and released), "pad:<button>" (an SDL gamepad button name pressed on
-   the first gamepad, e.g. pad:a) or "shot", which writes the window to
+   the first gamepad, e.g. pad:a), "text:<chars>" (typed into the text box being edited, '_' for
+   a space) or "shot", which writes the window to
    $NBA_MENU_SHOTS/menu_NN.png (default the current folder). */
 static struct {
   const char* p;
@@ -1194,6 +1611,12 @@ static void script_step(int ww, int wh) {
     fprintf(stderr, "[menu] %s\n", path);
     SDL_free(px);
     SDL_free(flip);
+    return;
+  }
+  if (!strncmp(tok, "text:", 5)) { /* typed text ('_' for a space) */
+    for (char* c = tok + 5; *c; ++c)
+      if (*c == '_') *c = ' ';
+    if (M.editing) edit_insert(tok + 5);
     return;
   }
   if (!strncmp(tok, "pad:", 4)) { /* a gamepad button on the first gamepad */
@@ -1235,6 +1658,7 @@ static void handle_event(const SDL_Event* e) {
     case SDL_EVENT_KEY_DOWN:
       M.used_pad = 0;
       if (M.capturing) { if (!e->key.repeat) capture_key(e->key.scancode); break; }
+      if (M.editing) { edit_key(&e->key); break; }
       if (e->key.key == SDLK_F11 || (e->key.key == SDLK_RETURN && (e->key.mod & SDL_KMOD_ALT))) {
         g_settings.fullscreen = !g_settings.fullscreen;
         settings_touched(SET_FULLSCREEN);
@@ -1249,6 +1673,10 @@ static void handle_event(const SDL_Event* e) {
       M.pad_type = SDL_GetGamepadTypeForID(e->gbutton.which);
       const int b = e->gbutton.button;
       if (M.capturing) { capture_pad(b); break; }
+      if (M.editing) {
+        M.edit_pad = 1;
+        if (b == SDL_GAMEPAD_BUTTON_WEST) { nav(NAV_DELETE); break; }
+      }
       if (b == SDL_GAMEPAD_BUTTON_LEFT_STICK || b == SDL_GAMEPAD_BUTTON_RIGHT_STICK) {
         SDL_Gamepad* g = SDL_GetGamepadFromID(e->gbutton.which);
         const int other = b == SDL_GAMEPAD_BUTTON_LEFT_STICK ? SDL_GAMEPAD_BUTTON_RIGHT_STICK : SDL_GAMEPAD_BUTTON_LEFT_STICK;
@@ -1270,8 +1698,11 @@ static void handle_event(const SDL_Event* e) {
     case SDL_EVENT_MOUSE_BUTTON_UP:
       if (e->button.button == SDL_BUTTON_LEFT) M.drag_row = -1;
       break;
+    case SDL_EVENT_TEXT_INPUT:
+      if (M.editing) edit_insert(e->text.text);
+      break;
     case SDL_EVENT_MOUSE_WHEEL:
-      if (!M.capturing) nav(e->wheel.y > 0 ? NAV_UP : e->wheel.y < 0 ? NAV_DOWN : NAV_NONE);
+      if (!M.capturing && !M.editing) nav(e->wheel.y > 0 ? NAV_UP : e->wheel.y < 0 ? NAV_DOWN : NAV_NONE);
       break;
     default: break;
   }
@@ -1313,6 +1744,7 @@ int menu_run(const MenuHost* host) {
     const float dt = (float)(M.now - last);
     last = M.now;
     poll_held();
+    if (host->idle) host->idle(1);
     if (M.capturing && M.now - M.capture_t0 > 8.0) M.capturing = 0;
 
     /* animation */
@@ -1341,7 +1773,9 @@ int menu_run(const MenuHost* host) {
       if (spent < 1.0 / hz) SDL_DelayPrecise((uint64_t)((1.0 / hz - spent) * 1e9));
     }
   }
+  edit_end(1);
   if (M.dirty) settings_save();
+  if (host->idle) host->idle(0);
   input_hold_until_released();
   return 0;
 }

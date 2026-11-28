@@ -207,3 +207,17 @@ void input_apply(const InputFrame* in) {
   ioasic_set_input(IOASIC_PORT_IN1, (uint16_t)~in->in1);
   ioasic_set_input(IOASIC_PORT_IN2, (uint16_t)(~in->in2 | 0x0F00)); /* bits 8-11: joystick adapter */
 }
+
+uint16_t input_player_get(const InputFrame* in, int i) {
+  const uint16_t port = i < 2 ? in->in1 : in->in2;
+  const uint16_t b = (uint16_t)((port >> (i & 1 ? 8 : 0)) >> 4) & 7; /* A, B, Turbo = bits 4-6 */
+  return (uint16_t)(in->stick[i] | b << 8 | ((in->sys & kStart[i]) ? 1u << 11 : 0) | ((in->sys & kCoin[i]) ? 1u << 12 : 0));
+}
+
+void input_player_set(InputFrame* in, int i, uint16_t v) {
+  in->stick[i] = (uint8_t)v;
+  uint16_t* port = i < 2 ? &in->in1 : &in->in2;
+  const int sh = i & 1 ? 8 : 0;
+  *port = (uint16_t)((*port & ~(0x70 << sh)) | (((v >> 8) & 7) << 4) << sh);
+  in->sys = (uint16_t)((in->sys & ~(kStart[i] | kCoin[i])) | ((v & 1u << 11) ? kStart[i] : 0) | ((v & 1u << 12) ? kCoin[i] : 0));
+}

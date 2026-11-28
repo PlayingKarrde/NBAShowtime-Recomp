@@ -19,6 +19,11 @@ typedef struct {
 
 void input_sample(uint64_t frame, InputFrame* out); /* read the local controls, after events were pumped */
 void input_apply(const InputFrame* in);             /* hand them to the I/O ASIC */
+/* One cabinet player's part of a frame as 16 bits (netplay): stick in bits 0-7, then A, B,
+   Turbo, Start, Coin in bits 8-12. */
+enum { INPUT_PLAYER_NEUTRAL = 0x33 };
+uint16_t input_player_get(const InputFrame* in, int player);
+void input_player_set(InputFrame* in, int player, uint16_t v);
 void input_hold_until_released(void); /* ignore buttons until all are up (after the menu) */
 uint32_t input_pad_held(SDL_Gamepad* g); /* held inputs as bits (see settings.h PAD_LT) */
 

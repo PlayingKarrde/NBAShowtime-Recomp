@@ -19,6 +19,8 @@ void ide_write(RecompContext* ctx, uint32_t phys, uint32_t value, int size);
    save writes the file if anything changed since (returns the count, 0 = unchanged, -1 = error). */
 int ide_overlay_load(const char* path);
 int ide_overlay_save(const char* path);
+void ide_read_lba(uint64_t lba, uint8_t* out);      /* 512 bytes, through the overlay */
+void ide_write_lba(uint64_t lba, const uint8_t* in); /* into the overlay */
 uint64_t ide_overlay_hash(void); /* hash of the written sectors (0 = none) */
 
 /* Statistics for diagnostics. */
