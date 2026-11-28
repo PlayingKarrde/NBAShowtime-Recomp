@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "adsp2100.h"
+#include "statehash.h"
 #include "vegas.h"
 
 Dcs2Stats g_dcs2_stats;
@@ -557,6 +558,18 @@ void dcs2_debug_dump(void) {
   for (int k = 0; k < 12; ++k) printf(" %04X:%06X", (uint16_t)(pc + k), pm_read(NULL, (uint16_t)(pc + k)));
   printf("\n");
 }
+/* The board's memories and timing (the DSP registers are covered by what they lead to). */
+uint64_t dcs2_state_hash(void) {
+  if (!d.present) return 0;
+  uint64_t h = state_hash(d.ipm, sizeof d.ipm, 1);
+  h = state_hash(d.idm, sizeof d.idm, h);
+  h = state_hash(d.pm_sram, sizeof d.pm_sram, h);
+  h = state_hash(d.dm_sram, sizeof d.dm_sram, h);
+  h = state_hash(d.dram, 0x200000 * sizeof(uint16_t), h);
+  const uint64_t t[4] = {d.main_synced, d.dsp_cycles, d.audio_wr, d.cpu.pc};
+  return state_hash(t, sizeof t, h);
+}
+
 int dcs2_audio_rate(void) { return d.rate ? d.rate : 31250; }
 
 int dcs2_audio_read(int16_t* out, int max_frames) {

@@ -55,16 +55,35 @@ void nvram_save(void) {
 
 int nvram_handles(uint32_t p) { return p >= NVRAM_BASE && p < NVRAM_BASE + NVRAM_SIZE; }
 
+/* The clock the game sees: the host's local time, or (nvram_set_clock) a fixed start that
+   advances with game time, so recordings and netplay peers read the same values. */
+static int clock_fixed;
+static int64_t clock_epoch;
+
+void nvram_set_clock(int fixed, int64_t epoch) {
+  clock_fixed = fixed;
+  clock_epoch = epoch - (int64_t)(g_vegas.cop0.cycles / 125000000u);
+}
+
 static uint8_t read8(uint32_t off) {
   if (off >= RTC_BASE + 1) {
-    /* Live clock (the control register's read latch is not modelled). */
-    const time_t now = time(NULL);
+    /* The control register's read latch is not modelled. */
     struct tm t;
+    if (clock_fixed) {
+      const time_t now = (time_t)(clock_epoch + (int64_t)(g_vegas.cop0.cycles / 125000000u));
 #ifdef _WIN32
-    localtime_s(&t, &now);
+      gmtime_s(&t, &now);
 #else
-    localtime_r(&now, &t);
+      gmtime_r(&now, &t);
 #endif
+    } else {
+      const time_t now = time(NULL);
+#ifdef _WIN32
+      localtime_s(&t, &now);
+#else
+      localtime_r(&now, &t);
+#endif
+    }
     switch (off - RTC_BASE) {
       case 1: return bcd(t.tm_sec);
       case 2: return bcd(t.tm_min);

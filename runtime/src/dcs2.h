@@ -20,6 +20,7 @@ void dcs2_ack_w(uint64_t now);                    /* SOUNDIN write */
 uint16_t dcs2_status(uint64_t now);               /* bits 7:6 for SOUNDSTAT, high byte = output control */
 int dcs2_present(void);
 void dcs2_debug_dump(void); /* print DSP state (diagnostics) */
+uint64_t dcs2_state_hash(void); /* memories and timing, for determinism checks (0 = no board) */
 
 /* Audio produced by the DSP (interleaved stereo, 16-bit). */
 int dcs2_audio_rate(void);

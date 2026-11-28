@@ -4,6 +4,7 @@
 // ide_overlay_save): the game stores records on its disk.
 #define _FILE_OFFSET_BITS 64
 #include "ide.h"
+#include "statehash.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -153,6 +154,19 @@ static void write_sector(uint64_t lba, const uint8_t* in) {
   (*page)[OVERLAY_PAGE * SECTOR + lba % OVERLAY_PAGE] = 1;
   ide.overlay_dirty = 1;
   g_ide_stats.sectors_written++;
+}
+
+/* Hash of every written sector and its LBA (0 when nothing was written). */
+uint64_t ide_overlay_hash(void) {
+  uint64_t h = 0;
+  for (uint64_t p = 0; p < ide.overlay_pages; ++p)
+    if (ide.overlay[p])
+      for (uint32_t s = 0; s < OVERLAY_PAGE; ++s)
+        if (ide.overlay[p][OVERLAY_PAGE * SECTOR + s]) {
+          const uint64_t lba = p * OVERLAY_PAGE + s;
+          h = state_hash(ide.overlay[p] + s * SECTOR, SECTOR, h ^ state_hash_mix(lba + 1));
+        }
+  return h;
 }
 
 /* Overlay file: "NBADISKW", u32 version 1, u32 count, then count x {u64 lba, 512 bytes}. */

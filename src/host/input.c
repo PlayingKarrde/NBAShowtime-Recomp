@@ -150,7 +150,7 @@ static int pos49(float v) {
 
 void input_hold_until_released(void) { I.hold = 1; }
 
-void input_update(uint64_t frame) {
+void input_sample(uint64_t frame, InputFrame* out) {
   read_keyboard();
   read_pads();
   if (I.hold) { /* the button that closed the menu must not reach the game */
@@ -163,6 +163,7 @@ void input_update(uint64_t frame) {
     if (!any) I.hold = 0;
   }
   uint16_t sys = 0, in1 = 0, in2 = 0;
+  memset(out, 0, sizeof *out);
   for (int i = 0; i < 4; ++i) {
     const Player* k = &I.kb[i];
     const Player* g = &I.pad[i];
@@ -173,7 +174,7 @@ void input_update(uint64_t frame) {
       x = 3 + 3 * dx;
       y = 3 + 3 * dy;
     }
-    ioasic_set_stick(i, x, y);
+    out->stick[i] = (uint8_t)(x | y << 4);
     const int b = k->buttons | g->buttons;
     const uint16_t bits = (uint16_t)(((b & BTN_A) ? 0x10 : 0) | ((b & BTN_B) ? 0x20 : 0) | ((b & BTN_TURBO) ? 0x40 : 0));
     if (i == 0) in1 |= bits;
@@ -192,12 +193,17 @@ void input_update(uint64_t frame) {
     if ((int)frame >= I.script[i].from && (int)frame < I.script[i].to) {
       if (I.script[i].port == 3) { /* player 1 stick: 1 up, 2 down, 4 left, 8 right */
         const uint16_t m = I.script[i].mask;
-        ioasic_set_stick(0, (m & 4) ? 0 : (m & 8) ? 6 : 3, (m & 1) ? 0 : (m & 2) ? 6 : 3);
+        out->stick[0] = (uint8_t)(((m & 4) ? 0 : (m & 8) ? 6 : 3) | ((m & 1) ? 0 : (m & 2) ? 6 : 3) << 4);
       } else if (I.script[i].port == 0) sys |= I.script[i].mask;
       else if (I.script[i].port == 1) in1 |= I.script[i].mask;
       else in2 |= I.script[i].mask;
     }
-  ioasic_set_input(IOASIC_PORT_SYSTEM, (uint16_t)~sys);
-  ioasic_set_input(IOASIC_PORT_IN1, (uint16_t)~in1);
-  ioasic_set_input(IOASIC_PORT_IN2, (uint16_t)(~in2 | 0x0F00)); /* bits 8-11: joystick adapter */
+  out->sys = sys, out->in1 = in1, out->in2 = in2;
+}
+
+void input_apply(const InputFrame* in) {
+  for (int i = 0; i < 4; ++i) ioasic_set_stick(i, in->stick[i] & 0xF, in->stick[i] >> 4);
+  ioasic_set_input(IOASIC_PORT_SYSTEM, (uint16_t)~in->sys);
+  ioasic_set_input(IOASIC_PORT_IN1, (uint16_t)~in->in1);
+  ioasic_set_input(IOASIC_PORT_IN2, (uint16_t)(~in->in2 | 0x0F00)); /* bits 8-11: joystick adapter */
 }

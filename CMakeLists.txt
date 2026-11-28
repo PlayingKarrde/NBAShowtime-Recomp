@@ -49,7 +49,7 @@ add_custom_command(
           -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
   DEPENDS ${CMAKE_SOURCE_DIR}/cmake/embed.cmake ${MENU_FONT}
   VERBATIM)
-set(HOST_SOURCES src/host/main.c src/host/renderer_gl.c src/host/input.c src/host/settings.c src/host/menu.c
+set(HOST_SOURCES src/host/main.c src/host/renderer_gl.c src/host/input.c src/host/settings.c src/host/menu.c src/host/replay.c
     src/host/ui_gl.c ${CMAKE_BINARY_DIR}/menu_assets.c)
 # Guest float semantics: no FMA contraction (R5000 madd.s is unfused), no strict aliasing games.
 set(GAME_CODE_OPTIONS -ffp-contract=off -fno-strict-aliasing -Wno-unused-label -Wno-unused-parameter

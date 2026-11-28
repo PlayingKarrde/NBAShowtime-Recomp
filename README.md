@@ -66,6 +66,7 @@ changed in the menu (Controls).
 ```
 nbashowtime [--aspect auto|16:9] [--fullscreen] [--window WxH] [--scale S]
             [--vsync] [--volume PERCENT] [--no-sound] [--save-dir DIR] [--no-save] [--perf]
+            [--record FILE | --replay FILE] [--hash-log FILE]
 ```
 The game starts in free play on a 4-player cabinet; both can be changed under Gameplay.
 
@@ -73,7 +74,8 @@ Settings changed in the menu are saved to `settings.ini` in your user data folde
 (`~/.local/share/NBAShowtimeRecomp/` on Linux, `%APPDATA%\NBAShowtimeRecomp\` on Windows), or
 next to the executable if a `settings.ini` is already there. The game's own saved data goes in the
 same folder: `nvram.bin` and `disk.bin` (`--save-dir DIR` puts them elsewhere, `--no-save` keeps
-nothing). Options given on the command line apply to that run only.
+nothing). Options given on the command line apply to that run only. `--record` saves the inputs of
+a session and `--replay` plays them back; see [docs/netplay.md](docs/netplay.md).
 
 ## Platform status
 | platform | status |
@@ -134,6 +136,8 @@ cmake --build build-clang          # now also builds nbagame.so from generated/
 - [docs/hardware.md](docs/hardware.md): the Vegas hardware as seen by the BIOS and game
 - [docs/syscalls.md](docs/syscalls.md): the BIOS syscall table
 - [docs/disk-format.md](docs/disk-format.md): the game's hard disk format
+- [docs/netplay.md](docs/netplay.md): input recording and replay, determinism checks, and the
+  netplay plan
 
 ## Legal
 This project is not affiliated with or endorsed by Midway, Warner Bros., the NBA or NBC.

@@ -19,6 +19,7 @@ void ide_write(RecompContext* ctx, uint32_t phys, uint32_t value, int size);
    save writes the file if anything changed since (returns the count, 0 = unchanged, -1 = error). */
 int ide_overlay_load(const char* path);
 int ide_overlay_save(const char* path);
+uint64_t ide_overlay_hash(void); /* hash of the written sectors (0 = none) */
 
 /* Statistics for diagnostics. */
 typedef struct {

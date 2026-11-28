@@ -27,6 +27,12 @@
 //   --unthrottled  run as fast as possible
 //   --dump DIR     write rendered frames as PNG (with --dump-every N, --dump-start N)
 //   --frames N     quit after N frames; --hidden: no visible window (testing)
+//   --record FILE  record the inputs of every vblank (with the clock, DIP switches and aspect
+//                  ratio they need); --replay FILE plays one back instead of the controls. A
+//                  replay matches only from the same saved data (use --no-save for both).
+//   --hash-log FILE write machine state hashes per vblank (--hash-every N): two runs that
+//                  diverge show where (see docs/netplay.md)
+//   --clock T      fixed game clock starting at T (seconds since 1970, UTC); recordings set it
 #include <math.h>
 #include <stdarg.h>
 #if defined(__linux__)
@@ -35,6 +41,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef _WIN32
 #include <process.h>
 #else
@@ -57,6 +64,7 @@
 #include "menu.h"
 #include "recomp.h"
 #include "renderer_gl.h"
+#include "replay.h"
 #include "settings.h"
 #include "vegas.h"
 
@@ -77,6 +85,12 @@ static struct {
   uint64_t wall_base_ns;
   double virt_base;
   uint8_t* readback;
+  /* recordings (replay.c) */
+  const char *record_path, *replay_path, *hash_path;
+  uint64_t hash_every, vblank;
+  int recording, replaying, have_dip;
+  uint16_t dip;
+  float lock_aspect; /* > 0: recording or replaying, the aspect ratio stays at this */
 } H;
 
 /* ---- aspect ratio ---- */
@@ -103,7 +117,8 @@ static void wanted_view(float* aspect, float* scale) {
   if (wh < 1) wh = 1;
   /* Widescreen is the game's (its patches, widescreen.c); the operator menu shows at 4:3. */
   const int in_game = !recomp_program_count || recomp_program() == &recomp_programs[0];
-  const float a = in_game ? clamp_aspect(g_settings.aspect > 0 ? g_settings.aspect : (float)ww / wh) : 4.0f / 3.0f;
+  const float want = H.lock_aspect > 0 ? H.lock_aspect : g_settings.aspect > 0 ? g_settings.aspect : (float)ww / wh;
+  const float a = in_game ? clamp_aspect(want) : 4.0f / 3.0f;
   *aspect = a;
   /* render at the displayed size: the window height, or less when bars go above and below */
   const float shown_h = ww < wh * a ? ww / a : (float)wh;
@@ -133,6 +148,7 @@ static void apply_view(void) {
 }
 
 static void cycle_aspect(void) {
+  if (H.lock_aspect > 0) { fprintf(stderr, "aspect ratio: fixed while recording or replaying\n"); return; }
   int cur = 0;
   for (int i = 0; i < N_ASPECTS; ++i)
     if (g_settings.aspect == k_aspects[i].aspect) cur = i;
@@ -183,6 +199,7 @@ static void save_game_data(void) {
 }
 
 static void quit(int code) {
+  replay_close();
   save_game_data();
   if (H.audio) SDL_DestroyAudioStream(H.audio);
   if (H.gl) SDL_GL_DestroyContext(H.gl);
@@ -487,6 +504,7 @@ static void stall_report(void) {
 }
 
 static void on_vblank(void) {
+  hashlog_write(H.vblank); /* the state this vblank's inputs are applied to */
   static uint64_t last_swap_frame, vblanks_since;
   if (H.frame != last_swap_frame) { last_swap_frame = H.frame; vblanks_since = 0; }
   else if (++vblanks_since == 570) stall_report();
@@ -497,7 +515,15 @@ static void on_vblank(void) {
     const uint64_t now = SDL_GetTicksNS();
     if (now - last_save > 5000000000ull) { save_game_data(); last_save = now; }
   }
-  input_update(H.frame);
+  InputFrame in;
+  input_sample(H.frame, &in);
+  if (H.replaying && !replay_next(&in)) {
+    fprintf(stderr, "replay: finished at vblank %llu (swap %llu)\n", (unsigned long long)H.vblank, (unsigned long long)H.frame);
+    quit(0);
+  }
+  if (H.recording) replay_record(&in);
+  input_apply(&in);
+  H.vblank++;
   if (H.throttle) pace();
 }
 
@@ -569,8 +595,9 @@ static void sync_cmos_shadow(int loaded) {
 /* Cabinet DIP switches (free play, 2 or 4 players): the game reads them as it starts. */
 static void apply_dip_switches(void) {
   g_settings_at_boot = g_settings;
-  ioasic_set_input(IOASIC_IN_DIP, getenv("NBA_DIP") ? (uint16_t)strtoul(getenv("NBA_DIP"), NULL, 16) /* tests */
-                                                     : settings_dip_switches(&g_settings));
+  ioasic_set_input(IOASIC_IN_DIP, H.have_dip ? H.dip /* a replay: the recording's */
+                                   : getenv("NBA_DIP") ? (uint16_t)strtoul(getenv("NBA_DIP"), NULL, 16) /* tests */
+                                                       : settings_dip_switches(&g_settings));
 }
 
 /* ---- exec: the operator menu and back ---- */
@@ -628,6 +655,8 @@ int main(int argc, char** argv) {
     }
   }
   const char* game_lib = NULL;
+  int clock_fixed = 0;
+  int64_t clock_start = 0;
   const char* save_dir = NULL;
   int no_save = 0;
   int win_w = 1280, win_h = 960, hidden = 0, no_sound = 0;
@@ -660,6 +689,11 @@ int main(int argc, char** argv) {
     else if (ARG("--dump-every")) H.dump_every = strtoull(next, NULL, 0);
     else if (ARG("--dump-start")) H.dump_start = strtoull(next, NULL, 0);
     else if (ARG("--frames")) H.max_frames = strtoull(next, NULL, 0);
+    else if (ARG("--record")) H.record_path = next;
+    else if (ARG("--replay")) H.replay_path = next;
+    else if (ARG("--hash-log")) H.hash_path = next;
+    else if (ARG("--hash-every")) H.hash_every = strtoull(next, NULL, 0);
+    else if (ARG("--clock")) { clock_fixed = 1; clock_start = strtoll(next, NULL, 0); }
     else if (!strcmp(a, "--fullscreen")) { g_settings.fullscreen = 1; settings_override(SET_FULLSCREEN); }
     else if (!strcmp(a, "--vsync")) { g_settings.vsync = 1; settings_override(SET_VSYNC); }
     else if (!strcmp(a, "--no-sound")) no_sound = 1;
@@ -672,6 +706,18 @@ int main(int argc, char** argv) {
 #undef ARG
   }
   if (!H.dump_every) H.dump_every = 1;
+  if (H.record_path && H.replay_path) { fprintf(stderr, "--record and --replay can't be used together\n"); return 2; }
+  ReplayHeader rh = {0};
+  if (H.replay_path) {
+    if (replay_play_open(H.replay_path, &rh) != 0) return 1;
+    if (rh.codegen != RECOMP_CODEGEN_REVISION)
+      fprintf(stderr, "replay: recorded with game code revision %u (this is %u); it may not play back the same\n",
+              rh.codegen, RECOMP_CODEGEN_REVISION);
+    H.replaying = 1;
+    H.have_dip = 1, H.dip = rh.dip;
+    H.lock_aspect = rh.aspect;
+    clock_fixed = 1, clock_start = rh.clock;
+  }
   if (getenv("NBA_MENU_AT")) {
     H.menu_at = strtoull(getenv("NBA_MENU_AT"), NULL, 0);
     SDL_unsetenv_unsafe("NBA_MENU_AT"); /* not again after a restart from the menu */
@@ -734,6 +780,23 @@ int main(int argc, char** argv) {
     if (n > 0 && H.verbose) fprintf(stderr, "%d saved disk sectors from %s\n", n, H.disk_path);
   }
 
+  if (H.replaying) {
+    if (rh.nvram_hash != replay_nvram_hash() || rh.disk_hash != ide_overlay_hash())
+      fprintf(stderr, "replay: the saved data differs from the recording's (NVRAM %s, disk %s); it will likely play back "
+                      "differently (record and replay with --no-save, or the same --save-dir copy)\n",
+              rh.nvram_hash == replay_nvram_hash() ? "same" : "differs", rh.disk_hash == ide_overlay_hash() ? "same" : "differs");
+  }
+  if (H.record_path) {
+    if (!clock_fixed) clock_fixed = 1, clock_start = (int64_t)time(NULL);
+    rh.codegen = RECOMP_CODEGEN_REVISION;
+    rh.clock = clock_start;
+    rh.dip = ioasic_get_input(IOASIC_IN_DIP);
+    rh.nvram_hash = replay_nvram_hash();
+    rh.disk_hash = ide_overlay_hash();
+  }
+  if (clock_fixed) nvram_set_clock(1, clock_start);
+  if (H.hash_path && hashlog_open(H.hash_path, H.hash_every) != 0) return 1;
+
   if (!SDL_Init(SDL_INIT_VIDEO | (no_sound ? 0 : SDL_INIT_AUDIO))) {
     fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
     return 1;
@@ -757,6 +820,11 @@ int main(int argc, char** argv) {
     float scale;
     wanted_view(&H.aspect, &scale);
     if (renderer_gl_init(scale, H.aspect, on_frame, NULL) != 0) return 1;
+    if (H.record_path) { /* the widescreen patches change game data: keep this ratio for the whole run */
+      H.lock_aspect = rh.aspect = H.aspect;
+      if (replay_record_open(H.record_path, &rh) != 0) return 1;
+      H.recording = 1;
+    }
     widescreen_patch(H.aspect);
     update_title(H.aspect);
     int w, h;
