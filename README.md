@@ -17,7 +17,7 @@ produced from it on your machine.
 - Keyboard controls and up to four gamepads, with analog sticks mapped onto the original
   49-way joysticks.
 - An in-game menu (Esc, or L3 + R3 on a gamepad) that pauses the game and changes gameplay
-  (free play, 2- or 4-player cabinet), graphics, audio and controls, with rebindable keys and
+  (free play, 2- or 4-player cabinet, skipping the boot screen), graphics, audio and controls, with rebindable keys and
   buttons. Works with a keyboard, gamepad or mouse, and saves the settings.
 - The game's saved data (CMOS audits and adjustments, and the records it writes to its hard disk)
   is kept between sessions.

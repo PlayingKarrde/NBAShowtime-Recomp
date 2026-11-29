@@ -162,6 +162,8 @@ static struct {
   uint64_t menu_at;
   char disk_path[1300]; /* saved disk sectors ("" = not kept) */  /* NBA_MENU_AT=N: open the menu at swap N (with NBA_MENU_SCRIPT, see menu.c) */
   uint64_t frame; /* buffer swaps so far */
+  int boot_ff;               /* running through the boot screen unseen (see boot_ff_begin) */
+  uint64_t boot_ff_vblanks;
   const char* dump_dir;
   uint64_t dump_every, dump_start, max_frames;
   uint64_t wall_base_ns;
@@ -448,11 +450,11 @@ static void pump_audio(void) {
       }
     A.n += (uint64_t)n * 2;
     produced += (uint64_t)n;
-    if (!H.audio) continue;
+    if (!H.audio || H.boot_ff) continue;
     if (SDL_GetAudioStreamQueued(H.audio) < max_queued) SDL_PutAudioStreamData(H.audio, buf, n * 4);
     else A.dropped_bytes += (uint64_t)n * 4;
   }
-  if (!H.audio) return;
+  if (!H.audio || H.boot_ff) return;
 
   int starved = SDL_SetAtomicInt(&A.starved, 0);
   const int short_bytes = SDL_SetAtomicInt(&A.starved_bytes, 0);
@@ -848,19 +850,21 @@ static void on_frame(void* user, uint64_t frame) {
     const double e = (t_emu_end - g_frame_done_ns) / 1e6;
     if (e > g_emu_worst) g_emu_worst = e;
   }
-  int ww, wh, dx, dy, dw, dh;
-  SDL_GetWindowSizeInPixels(H.window, &ww, &wh);
-  frame_rect(ww, wh, &dx, &dy, &dw, &dh);
-  renderer_gl_present(ww, wh, dx, dy, dw, dh, g_settings.sharp_scaling);
-  draw_net_overlay(ww, wh);
   const int dump = H.dump_dir && frame >= H.dump_start && (frame - H.dump_start) % H.dump_every == 0;
-  if (dump && H.dump_window) {
-    char path[1024];
-    snprintf(path, sizeof path, "%s/win_%06llu.png", H.dump_dir, (unsigned long long)frame);
-    dump_window(path, ww, wh);
+  if (!H.boot_ff) { /* nothing is shown while skipping the boot screen */
+    int ww, wh, dx, dy, dw, dh;
+    SDL_GetWindowSizeInPixels(H.window, &ww, &wh);
+    frame_rect(ww, wh, &dx, &dy, &dw, &dh);
+    renderer_gl_present(ww, wh, dx, dy, dw, dh, g_settings.sharp_scaling);
+    draw_net_overlay(ww, wh);
+    if (dump && H.dump_window) {
+      char path[1024];
+      snprintf(path, sizeof path, "%s/win_%06llu.png", H.dump_dir, (unsigned long long)frame);
+      dump_window(path, ww, wh);
+    }
+    SDL_GL_SwapWindow(H.window);
+    if (g_settings.vsync) glFinish(); /* wait for this vblank here: don't let the driver queue frames (latency) */
   }
-  SDL_GL_SwapWindow(H.window);
-  if (g_settings.vsync) glFinish(); /* wait for this vblank here: don't let the driver queue frames (latency) */
   g_frame_done_ns = SDL_GetTicksNS();
   if (H.perf && (g_frame_done_ns - t_emu_end) / 1e6 > g_present_worst) g_present_worst = (g_frame_done_ns - t_emu_end) / 1e6;
 
@@ -956,11 +960,41 @@ static void stall_report(void) {
   if (getenv("NBA_STALL_EXIT")) quit(5);
 }
 
+/* ---- skipping the boot screen ---- */
+/* The game starts on a screen with its version and the sound board's self-tests, run a line at a
+   time (80114EF0 calls 801148C8): about 3.5 s. With skip_boot_screen the host runs through it as
+   fast as it can, presenting nothing, playing no sound and not pacing. The game does exactly the
+   same work either way (the tests also set the board up), so recordings and state hashes don't
+   change. It ends when the game prints INITIALIZING GAME and calls 801B5460, which sets this word
+   (the only store of 1 to it; 801B5474 clears it). */
+#define BOOT_DONE_FLAG 0x003597D8u
+#define BOOT_FF_MAX_VBLANKS 1140 /* 20 s of game time: a game image without the flag still shows up */
+
+static void boot_ff_begin(void) {
+  H.boot_ff = g_settings.skip_boot_screen && !netplay_active() && !H.net_connecting;
+  H.boot_ff_vblanks = 0;
+}
+
+static void boot_ff_check(void) {
+  if (!H.boot_ff) return;
+  uint32_t done;
+  memcpy(&done, recomp_rdram + BOOT_DONE_FLAG, 4);
+  if (!done && ++H.boot_ff_vblanks < BOOT_FF_MAX_VBLANKS) return;
+  if (H.verbose)
+    fprintf(stderr, "boot screen skipped: %.2f s of game time in %.2f s\n", g_vegas.cop0.cycles / 125e6 - H.virt_base,
+            (SDL_GetTicksNS() - H.wall_base_ns) / 1e9);
+  H.boot_ff = 0;
+  audio_restart();
+  H.wall_base_ns = SDL_GetTicksNS(); /* game time runs at 57 Hz again from here */
+  H.virt_base = g_vegas.cop0.cycles / 125e6;
+}
+
 static void on_vblank(void) {
   hashlog_write(H.vblank); /* the state this vblank's inputs are applied to */
   static uint64_t last_swap_frame, vblanks_since;
   if (H.frame != last_swap_frame) { last_swap_frame = H.frame; vblanks_since = 0; }
   else if (++vblanks_since == 570) stall_report();
+  boot_ff_check();
   pump_audio();
   handle_events();
   { /* keep the CMOS (scores, audits, adjustments) on disk: at most every 5 s */
@@ -982,7 +1016,7 @@ static void on_vblank(void) {
   if (H.recording) replay_record(&in);
   input_apply(&in);
   H.vblank++;
-  if (H.throttle) pace();
+  if (H.throttle && !H.boot_ff) pace();
 }
 
 /* ---- boot ---- */
@@ -1084,6 +1118,7 @@ static void reboot_to_game(RecompContext* ctx, uint32_t entry) {
   apply_dip_switches(); /* a restart: DIP changes from the settings menu take effect now */
   recomp_set_program(&recomp_programs[0]);
   on_exec_started(ctx, &recomp_programs[0]);
+  boot_ff_begin();
   recomp_proc_exec(ctx, RECOMP_PROGRAM_BASE);
 }
 
@@ -1478,6 +1513,16 @@ int main(int argc, char** argv) {
   }
   if (clock_fixed) nvram_set_clock(1, clock_start);
   vegas_vblank_hook = on_vblank;
+  boot_ff_begin();
+  if (H.boot_ff && H.window) { /* black until the game's first screen after it */
+    int ww, wh;
+    SDL_GetWindowSizeInPixels(H.window, &ww, &wh);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, ww, wh);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    SDL_GL_SwapWindow(H.window);
+  }
   H.wall_base_ns = SDL_GetTicksNS();
   H.virt_base = g_vegas.cop0.cycles / 125e6;
 
