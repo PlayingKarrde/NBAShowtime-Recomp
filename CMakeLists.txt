@@ -15,6 +15,11 @@ if(MSVC)
 else()
   add_compile_options(-Wall -Wextra)
 endif()
+if(MINGW)
+  # Link the C/C++ runtime (libstdc++/libc++, libgcc/libunwind, winpthread) statically, so the
+  # engine and launcher need no DLLs besides SDL3.dll.
+  add_link_options(-static)
+endif()
 
 add_subdirectory(tools/recomp)
 
@@ -73,8 +78,9 @@ if(SDL3_FOUND AND NOT RECOMP_TRACE_CALLS)
   set_target_properties(nbashowtime PROPERTIES ENABLE_EXPORTS ON) # symbol names in stall reports
   if(WIN32)
     target_link_libraries(nbashowtime PRIVATE ws2_32) # netplay sockets
-  endif()
-  if(NOT WIN32 AND NOT APPLE)
+    # A GUI program: no console window behind the game (main.c attaches to a parent terminal).
+    set_target_properties(nbashowtime PROPERTIES WIN32_EXECUTABLE ON)
+  elseif(NOT APPLE)
     # Installed next to its own copy of SDL3 by the launcher.
     set_target_properties(nbashowtime PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
   endif()

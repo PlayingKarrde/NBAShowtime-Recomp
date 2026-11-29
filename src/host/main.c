@@ -57,12 +57,28 @@
 #include <string.h>
 #include <time.h>
 #ifdef _WIN32
+#include <io.h>
 #include <process.h>
 #else
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h> /* WinMain on Windows, where the engine is a GUI program */
+
+#ifdef _WIN32
+/* The engine is built as a GUI program on Windows (no console window behind the game). Run from a
+   terminal, it borrows that terminal's console so messages still show; redirected output is
+   left alone. */
+__declspec(dllimport) int __stdcall AttachConsole(unsigned long process_id);
+static void attach_parent_console(void) {
+  if (_fileno(stdout) >= 0 && _fileno(stderr) >= 0) return; /* already redirected */
+  if (!AttachConsole((unsigned long)-1 /* ATTACH_PARENT_PROCESS */)) return;
+  if (_fileno(stdout) < 0) freopen("CONOUT$", "w", stdout);
+  if (_fileno(stderr) < 0) freopen("CONOUT$", "w", stderr);
+}
+#endif
 
 #include "../../runtime/src/dcs2.h"
 #include "../../runtime/src/ioasic.h"
@@ -84,6 +100,55 @@
 #include "../../runtime/src/statehash.h"
 #include "settings.h"
 #include "vegas.h"
+
+/* Exit codes, for launchers (RecompLauncher shows a message for each, see recomplauncher.json). */
+enum {
+  EXIT_OK = 0,
+  EXIT_ERROR = 1,          /* anything else */
+  EXIT_USAGE = 2,          /* a bad command-line option */
+  EXIT_NO_GAME = 10,       /* the game library (nbagame) is missing: the game has not been built */
+  EXIT_OLD_GAME = 11,      /* the game library is from another version: build it again */
+  EXIT_NO_DATA = 12,       /* data/ is missing or damaged (boot snapshot, disk image, sound ROM) */
+  EXIT_NO_GRAPHICS = 13,   /* no window or OpenGL 3.3 context */
+};
+
+static int started_by_launcher(void) {
+  const char* v = getenv("RECOMPLAUNCHER");
+  return v && !strcmp(v, "1");
+}
+
+/* Without a terminal to show them (a launcher, or a double-click on Windows), the messages go to
+   logs/nbashowtime.log next to settings.ini; the run before is kept as previous.log. Messages
+   already going somewhere on purpose (a terminal, or redirected to a file or pipe: `2> log.txt`)
+   stay there, unless RecompLauncher started the game. */
+#ifdef _WIN32
+__declspec(dllimport) int __stdcall GetConsoleMode(void* console, unsigned long* mode);
+__declspec(dllimport) unsigned long __stdcall GetFileType(void* file);
+#endif
+static void open_log_file(void) {
+  if (!started_by_launcher()) {
+#ifdef _WIN32
+    /* a console (not _isatty, which is also true for NUL), a file or a pipe */
+    unsigned long mode;
+    if (_fileno(stderr) >= 0) {
+      void* h = (void*)_get_osfhandle(_fileno(stderr));
+      const unsigned long type = GetFileType(h);
+      if (GetConsoleMode(h, &mode) || type == 1 /* FILE_TYPE_DISK */ || type == 3 /* FILE_TYPE_PIPE */) return;
+    }
+#else
+    struct stat st;
+    if (isatty(fileno(stderr)) || (fstat(fileno(stderr), &st) == 0 && (S_ISREG(st.st_mode) || S_ISFIFO(st.st_mode)))) return;
+#endif
+  }
+  char dir[1300], path[1400], prev[1400];
+  snprintf(dir, sizeof dir, "%slogs", settings_dir());
+  SDL_CreateDirectory(dir);
+  snprintf(path, sizeof path, "%s/nbashowtime.log", dir);
+  snprintf(prev, sizeof prev, "%s/previous.log", dir);
+  remove(prev);
+  rename(path, prev);
+  if (freopen(path, "w", stderr)) setvbuf(stderr, NULL, _IONBF, 0);
+}
 
 static struct {
   SDL_Window* window;
@@ -1130,6 +1195,9 @@ static void net_status(const char* text) {
 }
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+  attach_parent_console();
+#endif
   const char* ram = "work/dumps/entry_ram.bin";
   const char* regs = "work/dumps/entry_regs.json";
   const char* disk = "work/nbashowt.img";
@@ -1156,6 +1224,13 @@ int main(int argc, char** argv) {
   int no_save = 0;
   int win_w = 1280, win_h = 960, hidden = 0, no_sound = 0;
   settings_load();
+  open_log_file();
+  {
+    /* Started from RecompLauncher's Big Picture mode (a controller, maybe no keyboard): full
+       screen for this run, without changing the saved setting. */
+    const char* mode = getenv("RECOMPLAUNCHER_MODE");
+    if (mode && !strcmp(mode, "bigpicture")) { g_settings.fullscreen = 1; settings_override(SET_FULLSCREEN); }
+  }
   g_argv = argv;
   H.throttle = 1;
   H.dump_every = 60;
@@ -1176,7 +1251,7 @@ int main(int argc, char** argv) {
       if (!SDL_strcasecmp(next, "auto")) g_settings.aspect = 0;
       else if (sscanf(next, "%f:%f", &a, &b) == 2 && b > 0) g_settings.aspect = clamp_aspect(a / b);
       else if (atof(next) > 0) g_settings.aspect = clamp_aspect((float)atof(next));
-      else { fprintf(stderr, "--aspect: expected auto, W:H or a number, got %s\n", next); return 2; }
+      else { fprintf(stderr, "--aspect: expected auto, W:H or a number, got %s\n", next); return EXIT_USAGE; }
       settings_override(SET_ASPECT);
     }
     else if (ARG("--dump")) H.dump_dir = next;
@@ -1210,7 +1285,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(a, "--no-save")) no_save = 1;
     else if (!strcmp(a, "--verbose")) H.verbose = 1;
     else if (!strcmp(a, "--perf")) H.perf = 1;
-    else { fprintf(stderr, "unknown option %s (see the comment at the top of src/host/main.c)\n", a); return 2; }
+    else { fprintf(stderr, "unknown option %s (see the comment at the top of src/host/main.c)\n", a); return EXIT_USAGE; }
 #undef ARG
   }
   if (!H.dump_every) H.dump_every = 1;
@@ -1250,10 +1325,12 @@ int main(int argc, char** argv) {
       game_library_default_path(lib_path, sizeof lib_path);
       game_lib = lib_path;
     }
-    if (game_library_load(game_lib, why, sizeof why) != 0) {
+    const int r = game_library_load(game_lib, why, sizeof why);
+    if (r != 0) {
       fprintf(stderr, "%s\n", why);
-      if (!hidden) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NBA Showtime", why, NULL);
-      return 1;
+      /* A launcher shows its own message for the exit code. */
+      if (!hidden && !started_by_launcher()) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NBA Showtime", why, NULL);
+      return r == -2 ? EXIT_OLD_GAME : EXIT_NO_GAME;
     }
   }
 #else
@@ -1277,10 +1354,10 @@ int main(int argc, char** argv) {
     if (slash) slash[1] = 0; else dir[0] = 0;
     snprintf(nile, sizeof nile, "%sentry_nile.bin", dir);
     snprintf(sio, sizeof sio, "%sentry_sio.bin", dir);
-    if (vegas_init(disk, nile, sio, sound) != 0) { fprintf(stderr, "cannot open disk image %s\n", disk); return 1; }
+    if (vegas_init(disk, nile, sio, sound) != 0) { fprintf(stderr, "cannot open disk image %s\n", disk); return EXIT_NO_DATA; }
     g_boot.ram = ram, g_boot.regs = regs;
   }
-  if (load_entry(&ctx, ram, regs) != 0) return 1;
+  if (load_entry(&ctx, ram, regs) != 0) return EXIT_NO_DATA;
   /* online peers must run the same game: the boot snapshot, code revision and protocol */
   H.net.build = state_hash(recomp_rdram, RECOMP_RAM_SIZE, (uint64_t)RECOMP_CODEGEN_REVISION << 32 | NETPLAY_PROTOCOL);
   apply_dip_switches();
@@ -1316,7 +1393,7 @@ int main(int argc, char** argv) {
 
   if (!SDL_Init(SDL_INIT_VIDEO | (no_sound ? 0 : SDL_INIT_AUDIO))) {
     fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
-    return 1;
+    return EXIT_NO_GRAPHICS;
   }
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
@@ -1326,17 +1403,17 @@ int main(int argc, char** argv) {
   if (g_settings.fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
   if (hidden) flags |= SDL_WINDOW_HIDDEN;
   H.window = SDL_CreateWindow("NBA Showtime", win_w, win_h, flags);
-  if (!H.window) { fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError()); return 1; }
+  if (!H.window) { fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError()); return EXIT_NO_GRAPHICS; }
   H.gl = SDL_GL_CreateContext(H.window);
-  if (!H.gl) { fprintf(stderr, "SDL_GL_CreateContext: %s\n", SDL_GetError()); return 1; }
+  if (!H.gl) { fprintf(stderr, "SDL_GL_CreateContext: %s\n", SDL_GetError()); return EXIT_NO_GRAPHICS; }
   SDL_SyncWindow(H.window); /* let fullscreen take effect before sizing the render target */
-  if (nba_gl_load() != 0) return 1;
+  if (nba_gl_load() != 0) return EXIT_NO_GRAPHICS;
   apply_vsync();
   H.focused = 1;
   {
     float scale;
     wanted_view(&H.aspect, &scale);
-    if (renderer_gl_init(scale, H.aspect, on_frame, NULL) != 0) return 1;
+    if (renderer_gl_init(scale, H.aspect, on_frame, NULL) != 0) return EXIT_NO_GRAPHICS;
     widescreen_patch(cull_aspect());
     update_title(H.aspect);
     int w, h;
