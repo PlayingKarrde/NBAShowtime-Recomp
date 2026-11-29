@@ -23,6 +23,8 @@ typedef struct {
   const char* lobby;      /* lobby server "host[:port]" (NULL or "" = none): room codes, hole
                              punching and the relay (tools/lobby/nbalobby.c) */
   int guests;             /* host: machines to wait for (1-3) */
+  int wait_start;         /* host: a waiting room: up to 3 machines join, and the game starts
+                             when netplay_request_start is called (guests is then ignored) */
   int slot;               /* first cabinet slot wanted (1-4), 0 = any */
   int local_players;      /* controllers on this machine that play (1-4) */
   int delay;              /* input delay in vblanks, 0 = from the ping */
@@ -65,6 +67,27 @@ void netplay_frame(uint64_t vblank, InputFrame* io);
 void netplay_idle(int paused);  /* call while the game is paused here (the menu) */
 void netplay_stop(void);        /* tell the others and close */
 const char* netplay_summary(void); /* "Online: P1 · 34 ms · delay 2" */
+/* The waiting room, while netplay_start is connecting (its pump callback can draw it). */
+typedef struct NetWaitView {
+  int hosting;
+  int wait_start;         /* host: waiting for netplay_request_start */
+  char code[NETPLAY_CODE_LEN + 1]; /* the room code ("" = none, or not yet from the lobby) */
+  char address[64];       /* no room code: the address to give out (host) or being joined */
+  char status[160];       /* what is happening now */
+  int nplayers;           /* machines in the room, the host first */
+  struct {
+    char name[16];
+    uint8_t slots;        /* bit n = cabinet slot n + 1 */
+    int ping_ms;          /* -1 = not measured yet; the host's own row is 0 */
+    int you, host;
+  } player[4];
+  int known;              /* guest: the host has sent the room (until then, nplayers is 0) */
+  int can_start;          /* host: netplay_request_start would start now (someone has joined) */
+  int starting;
+} NetWaitView;
+int netplay_wait_view(NetWaitView* v); /* fills v; 0 when not connecting */
+void netplay_request_start(void);      /* host with wait_start: start with whoever has joined */
+
 /* `s` is a room code (5 letters, no I or O; any case) rather than an address: writes it in
    capitals to out (6 bytes) and returns 1 */
 int netplay_room_code(const char* s, char* out);

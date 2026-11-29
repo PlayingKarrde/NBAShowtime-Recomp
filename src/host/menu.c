@@ -17,6 +17,7 @@
 #include "../../runtime/src/raster_sw.h"
 #include "gl_funcs.h"
 #include "input.h"
+#include "netplay.h"
 #include "settings.h"
 #include "ui_gl.h"
 
@@ -150,17 +151,17 @@ static int build_rows(int page, Row* r) {
         r[n++] = (Row){R_NET_STATUS, 0, K_INFO};
         r[n++] = (Row){R_NET_LEAVE, 0, K_ACTION};
       } else {
+        /* the two things people come here for first, then the details, then the plumbing */
         r[n++] = (Row){R_NET_NAME, 0, K_TEXT};
-        r[n++] = (Row){R_NET_LOBBY, 0, K_TEXT};
-        r[n++] = (Row){R_NET_PORT, 0, K_TEXT};
-        r[n++] = (Row){R_NET_GUESTS, 0, K_CHOICE};
         r[n++] = (Row){R_NET_HOST, 0, K_ACTION};
         r[n++] = (Row){R_NET_ADDRESS, 0, K_TEXT};
         r[n++] = (Row){R_NET_JOIN, 0, K_ACTION};
         r[n++] = (Row){R_NET_SLOT, 0, K_CHOICE};
-        r[n++] = (Row){R_NET_DELAY, 0, K_CHOICE};
         r[n++] = (Row){R_NET_BRING, 0, K_TEXT};
         r[n++] = (Row){R_NET_PIN, 0, K_TEXT};
+        r[n++] = (Row){R_NET_DELAY, 0, K_CHOICE};
+        r[n++] = (Row){R_NET_LOBBY, 0, K_TEXT};
+        r[n++] = (Row){R_NET_PORT, 0, K_TEXT};
       }
       r[n++] = (Row){R_NET_INFO, 0, K_TOGGLE};
       break;
@@ -187,10 +188,10 @@ static const char* row_label(const Row* r) {
     case R_NET_NAME: return "Your Name";
     case R_NET_PORT: return "Host Port";
     case R_NET_GUESTS: return "Wait For";
-    case R_NET_HOST: return "Host Game";
-    case R_NET_ADDRESS: return "Room Code or Address";
+    case R_NET_HOST: return "Create Room";
+    case R_NET_ADDRESS: return g_settings.net_lobby[0] ? "Room Code" : "Host Address";
     case R_NET_LOBBY: return "Lobby Server";
-    case R_NET_JOIN: return "Join Game";
+    case R_NET_JOIN: return "Join Room";
     case R_NET_SLOT: return "Your Player Slot";
     case R_NET_DELAY: return "Input Delay";
     case R_NET_BRING: return "Bring Player Record";
@@ -240,7 +241,7 @@ static const char* row_help(const Row* r) {
       static char buf[320];
       const char* what = r->id == R_NET_NAME ? "Shown to the other players."
                        : r->id == R_NET_PORT ? "The UDP port to host on (7650 by default). With a lobby server you get a room code instead of forwarding it."
-                       : r->id == R_NET_ADDRESS ? "The host's room code (5 letters, needs a lobby server), or its address: 192.168.1.20 or example.com:7651."
+                       : r->id == R_NET_ADDRESS ? "The code on the host's screen (5 letters). Without a lobby server, the host's address instead: 192.168.1.20 or example.com:7651."
                        : r->id == R_NET_LOBBY ? "Optional: a lobby server (tools/lobby) for room codes, so nobody forwards a port: lobby.example.com or HOST:PORT."
                        : r->id == R_NET_BRING ? "Optional: the initials of one of your saved player records. Enter it in the game with PIN 0000; its new stats come back to your save."
                                               : "Only needed when several of your records have these initials. Never saved.";
@@ -250,8 +251,12 @@ static const char* row_help(const Row* r) {
       return buf;
     }
     case R_NET_GUESTS: return "How many other machines must join before the game starts (up to 3; each can have several players).";
-    case R_NET_HOST: return "Restart as the host and wait for the others to join; with a lobby server, you get a room code to give them. Any game in progress will be lost.";
-    case R_NET_JOIN: return "Restart and join the host by the room code or address above. Any game in progress will be lost.";
+    case R_NET_HOST:
+      return g_settings.net_lobby[0] ? "Open a room and get a code to give the others. Start the game when everyone is in. Any game in progress will be lost."
+                                     : "Open a room the others join with your address (set a Lobby Server below for a room code instead). Any game in progress will be lost.";
+    case R_NET_JOIN:
+      return g_settings.net_lobby[0] ? "Join the room with the code above. You wait in the room until the host starts. Any game in progress will be lost."
+                                     : "Join the host at the address above. You wait in the room until the host starts. Any game in progress will be lost.";
     case R_NET_SLOT: return "The cabinet player slot you want. Any takes the first free one; the host settles clashes.";
     case R_NET_DELAY:
       return "Vblanks of input delay (about 17.5 ms each). Auto picks it from the ping; raise it if the game stutters. "
@@ -703,7 +708,13 @@ static void activate(const Row* r) {
         toast("Controls reset to defaults");
       }
       if ((r->id == R_NET_HOST || r->id == R_NET_JOIN || r->id == R_NET_LEAVE) && M.host->online) {
-        if (r->id == R_NET_JOIN && !g_settings.net_address[0]) { toast("Type in the host's address first"); break; }
+        char code[NETPLAY_CODE_LEN + 1];
+        if (r->id == R_NET_JOIN && !g_settings.net_address[0]) { toast(g_settings.net_lobby[0] ? "Type in the room code first" : "Type in the host's address first"); break; }
+        if (r->id == R_NET_JOIN && netplay_room_code(g_settings.net_address, code) && !g_settings.net_lobby[0]) {
+          toast("Room codes need a Lobby Server (further down)");
+          break;
+        }
+        if (r->id == R_NET_JOIN && netplay_room_code(g_settings.net_address, code)) snprintf(g_settings.net_address, sizeof g_settings.net_address, "%s", code);
         if (!g_settings.net_name[0]) snprintf(g_settings.net_name, sizeof g_settings.net_name, "Player");
         settings_save();
         M.host->online(r->id == R_NET_HOST ? MENU_ONLINE_HOST : r->id == R_NET_JOIN ? MENU_ONLINE_JOIN : MENU_ONLINE_LEAVE);
@@ -1265,7 +1276,7 @@ static void draw_textfield(const Row* r, int sel, float xl, float xr, float cy, 
   }
   if (v[0]) draw_text(UI_FONT_BODY, px, ui_alpha(C_WHITE, alpha), tx, cy, UI_ALIGN_LEFT, v);
   else if (!editing) {
-    const char* ph = r->id == R_NET_ADDRESS ? "e.g. KQXRT or 192.168.1.20:7650" : "None";
+    const char* ph = r->id != R_NET_ADDRESS ? "None" : g_settings.net_lobby[0] ? "e.g. KQXRT" : "e.g. 192.168.1.20";
     draw_text(UI_FONT_BODY, px, ui_alpha(C_DIM, alpha * 0.8f), tx, cy, UI_ALIGN_LEFT, ph);
   }
   if (editing) {
@@ -1292,7 +1303,7 @@ static void draw_info(const Row* r, float xr, float cy, float alpha) {
 static const char* action_prompt(const Row* r) {
   switch (r->id) {
     case R_RESTART: return "PRESS TO RESTART";
-    case R_NET_HOST: return "PRESS TO HOST";
+    case R_NET_HOST: return "PRESS TO CREATE";
     case R_NET_JOIN: return "PRESS TO JOIN";
     case R_NET_LEAVE: return "PRESS TO LEAVE";
     default: return "PRESS TO RESET";
@@ -1585,6 +1596,164 @@ void menu_draw_overlay(int ww, int wh, const char* banner, const char* hint, con
         draw_text(UI_FONT_BODY, 21, 0xFFE0E6F2u, kx + kw + 10, y + h - 36, UI_ALIGN_LEFT, hint);
       }
     }
+  }
+  ui_end();
+}
+
+/* ---- the online waiting room (outside the menu, while connecting) ---- */
+static void stripe(float cx, float y) {
+  const float sw = 54;
+  UiBox blue = {0xFF2F62F0u, 0xFF1A3CB0u, 0, 0, 0, 1.0f, 0, 0};
+  UiBox white = {0xFFFFFFFFu, 0xFFD0D6E4u, 0, 0, 0, 1.0f, 0, 0};
+  UiBox red = {0xFFE8343Au, 0xFFA81820u, 0, 0, 0, 1.0f, 0, 0};
+  ui_box(X(cx - sw - 16), Y(y), S(sw), S(4), &blue);
+  ui_box(X(cx - 8), Y(y), S(16), S(4), &white);
+  ui_box(X(cx + 16), Y(y), S(sw), S(4), &red);
+}
+
+static void pulse_dots(float cx, float cy, double now) {
+  for (int i = 0; i < 3; ++i) {
+    const float p = 0.5f + 0.5f * sinf((float)(now * 5.0 - i * 0.9));
+    const float r = 4.0f + 1.5f * p;
+    UiBox dot = {ui_alpha(C_GOLD, 0.35f + 0.65f * p), ui_alpha(0xFFE0A010u, 0.35f + 0.65f * p), 0, S(r), 0, 0, 0, 0};
+    ui_box(X(cx + (i - 1) * 20 - r), Y(cy - r), S(2 * r), S(2 * r), &dot);
+  }
+}
+
+/* one footer prompt: a key or button, then its label; returns the width used */
+typedef struct { const char* key; int button; const char* label; float alpha; } RoomHint;
+static float room_hint(const RoomHint* h, int pad, float x, float cy, int measure) {
+  const float gh = 30;
+  float gw = gh;
+  if (pad) {
+    if (!measure) pad_glyph(h->button, x + gh * 0.5f, cy, gh, h->alpha);
+  } else {
+    const float px = gh * 0.62f, tw = ui_text_width(UI_FONT_BODY, S(px), h->key) / M.k;
+    gw = tw + gh * 0.7f < gh ? gh : tw + gh * 0.7f;
+    if (!measure) keycap(x, cy, gh, h->key, h->alpha, 0, NULL);
+  }
+  const float lw = ui_text_width(UI_FONT_BODY, S(21), h->label) / M.k;
+  if (!measure) draw_text(UI_FONT_BODY, 21, ui_alpha(0xFFE0E6F2u, h->alpha), x + gw + 10, cy, UI_ALIGN_LEFT, h->label);
+  return gw + 10 + lw;
+}
+
+void menu_draw_room(int ww, int wh, const NetWaitView* v, int pad, const char* toast) {
+  if (ww <= 0 || wh <= 0 || ui_init() != 0) return;
+  M.ww = ww, M.wh = wh;
+  M.k = fminf(ww / 1280.0f, wh / 720.0f);
+  M.ox = (ww - 1280.0f * M.k) * 0.5f;
+  M.oy = (wh - 720.0f * M.k) * 0.5f;
+  const double now = SDL_GetTicksNS() / 1e9;
+  ui_begin(ww, wh);
+  ui_fill(0, 0, (float)ww, (float)wh, 0xB8000008u);
+
+  const float w = 800, h = 630, x = 640 - w * 0.5f, y = 45;
+  UiBox body = {0xF41A2A5Cu, 0xF8070C22u, 0xFFFFFFFFu, S(18), S(2.5f), 0, 0, 1};
+  ui_box(X(x), Y(y), S(w), S(h), &body);
+  UiText head = text_style(UI_FONT_DISPLAY, 24, C_WHITE);
+  head.style = UI_TEXT_GOLD;
+  head.outline = S(1.5f);
+  head.outline_col = 0xFF3A1A00u;
+  ui_text(&head, X(640), Y(y + 34), UI_ALIGN_CENTER, v->hosting ? "YOUR ROOM" : "JOINING A ROOM");
+  stripe(640, y + 52);
+
+  /* the room code, as big tiles; or the address */
+  const float cy0 = y + 84;
+  if (v->code[0]) {
+    draw_text(UI_FONT_BODY, 18, C_DIM, 640, cy0, UI_ALIGN_CENTER, "ROOM CODE");
+    const float tw = 78, th = 92, gap = 14, total = NETPLAY_CODE_LEN * tw + (NETPLAY_CODE_LEN - 1) * gap;
+    for (int i = 0; i < NETPLAY_CODE_LEN; ++i) {
+      const float tx = 640 - total * 0.5f + i * (tw + gap), ty = cy0 + 18;
+      UiBox tile = {C_BLUE_HI, C_BLUE_LO, 0xFFFFFFFFu, S(10), S(2.0f), 0, 0.85f, 1};
+      ui_box(X(tx), Y(ty), S(tw), S(th), &tile);
+      const char letter[2] = {v->code[i], 0};
+      UiText t = text_style(UI_FONT_DISPLAY, 60, C_WHITE);
+      t.style = UI_TEXT_CHROME;
+      t.outline = S(2.5f);
+      t.outline_col = 0xE0030820u;
+      ui_text(&t, X(tx + tw * 0.5f), Y(ty + th * 0.5f), UI_ALIGN_CENTER, letter);
+    }
+    if (v->hosting) draw_text(UI_FONT_BODY, 20, 0xFFE0E6F2u, 640, cy0 + 136, UI_ALIGN_CENTER, "Give this code to the others: they enter it on the Online page and Join Room.");
+  } else if (v->hosting) {
+    const int pending = !strncmp(v->status, "Getting", 7);
+    draw_text(UI_FONT_BODY, 18, C_DIM, 640, cy0, UI_ALIGN_CENTER, pending ? "ROOM CODE" : "YOUR ADDRESS");
+    if (pending) pulse_dots(640, cy0 + 64, now);
+    else draw_label(46, C_WHITE, 1.0f, 640, cy0 + 64, UI_ALIGN_CENTER, v->address);
+    draw_text(UI_FONT_BODY, 20, 0xFFE0E6F2u, 640, cy0 + 136, UI_ALIGN_CENTER,
+              pending ? "Asking the lobby server for a code" : "The others join with this address. Over the internet, set a Lobby Server for a room code.");
+  } else {
+    draw_text(UI_FONT_BODY, 18, C_DIM, 640, cy0, UI_ALIGN_CENTER, "HOST");
+    draw_label(46, C_WHITE, 1.0f, 640, cy0 + 64, UI_ALIGN_CENTER, v->address);
+  }
+
+  /* the cabinet slots */
+  static const uint32_t k_slot_hi[4] = {0xFF3F82FFu, 0xFFF0484Au, 0xFFF2C230u, 0xFF4CC25Au};
+  static const uint32_t k_slot_lo[4] = {0xFF0B2E9Eu, 0xFF8A0E14u, 0xFF9A6A08u, 0xFF16702Au};
+  const float lx = x + 70, lw = w - 140, ry0 = cy0 + 172, rh = 58;
+  for (int s = 0; s < 4; ++s) {
+    const float ry = ry0 + s * rh, cy = ry + rh * 0.5f - 4;
+    int who = -1;
+    for (int i = 0; i < v->nplayers; ++i)
+      if (v->player[i].slots & (1u << s)) who = i;
+    UiBox row = {who >= 0 ? 0x5A2A4A9Cu : 0x30101830u, who >= 0 ? 0x5A10205Au : 0x30080C1Cu, 0x30FFFFFFu, S(10), S(1.2f), 0, 0, 0};
+    ui_box(X(lx), Y(ry), S(lw), S(rh - 8), &row);
+    char tag[4] = {'P', (char)('1' + s), 0, 0};
+    glossy_bar(lx + 8, ry + 7, 56, rh - 22, k_slot_hi[s], k_slot_lo[s], who >= 0 ? 1.0f : 0.35f, 0.0f);
+    draw_label(22, C_WHITE, who >= 0 ? 1.0f : 0.5f, lx + 36, cy, UI_ALIGN_CENTER, tag);
+    if (who < 0) {
+      draw_text(UI_FONT_BODY, 22, ui_alpha(C_DIM, 0.8f), lx + 84, cy, UI_ALIGN_LEFT, !v->hosting && !v->known ? "" : "Open");
+      continue;
+    }
+    const float nw = draw_label(26, C_WHITE, 1.0f, lx + 84, cy, UI_ALIGN_LEFT, v->player[who].name);
+    float tx = lx + 84 + nw + 14;
+    const char* tags[2] = {v->player[who].host ? "HOST" : NULL, v->player[who].you ? "YOU" : NULL};
+    for (int t = 0; t < 2; ++t) {
+      if (!tags[t]) continue;
+      const float pw = ui_text_width(UI_FONT_BODY, S(15), tags[t]) / M.k + 18;
+      UiBox pill = {t ? 0xFFFFD23Cu : 0xFFE6ECFAu, t ? 0xFFE0A010u : 0xFFB9C2D6u, 0, S(11), 0, 0, 0, 0};
+      ui_box(X(tx), Y(cy - 11), S(pw), S(22), &pill);
+      draw_text(UI_FONT_BODY, 15, 0xFF141A2Au, tx + pw * 0.5f, cy, UI_ALIGN_CENTER, tags[t]);
+      tx += pw + 8;
+    }
+    const int ping = v->player[who].ping_ms;
+    if (!v->player[who].host || !v->hosting) {
+      char ps[24];
+      if (ping < 0) snprintf(ps, sizeof ps, "measuring");
+      else if (v->player[who].host && !v->hosting) snprintf(ps, sizeof ps, "%d ms to you", ping);
+      else snprintf(ps, sizeof ps, "%d ms", ping);
+      const uint32_t pc = ping < 0 ? C_DIM : ping < 60 ? 0xFF7CE08Au : ping < 120 ? C_GOLD : 0xFFFF7A70u;
+      if (!(v->player[who].you && !v->player[who].host)) draw_text(UI_FONT_BODY, 21, pc, lx + lw - 20, cy, UI_ALIGN_RIGHT, ps);
+    }
+  }
+
+  /* what is happening */
+  const float sy = ry0 + 4 * rh + 18;
+  if (v->status[0]) {
+    /* the text and its dots centred together */
+    const float sw = ui_text_width(UI_FONT_BODY, S(22), v->status) / M.k, dots = 70;
+    draw_text(UI_FONT_BODY, 22, 0xFFE0E6F2u, 640 - (sw + dots) * 0.5f, sy, UI_ALIGN_LEFT, v->status);
+    pulse_dots(640 + (sw + dots) * 0.5f - 22, sy, now);
+  }
+
+  /* what to press */
+  RoomHint hints[3];
+  int n = 0;
+  if (v->hosting && v->wait_start)
+    hints[n++] = (RoomHint){"Enter", SDL_GAMEPAD_BUTTON_SOUTH, "Start game", v->can_start ? 1.0f : 0.35f};
+  if (v->hosting && (v->code[0] || (v->address[0] && strncmp(v->address, "port ", 5))))
+    hints[n++] = (RoomHint){"C", SDL_GAMEPAD_BUTTON_NORTH, v->code[0] ? "Copy code" : "Copy address", 1.0f};
+  hints[n++] = (RoomHint){"Esc", SDL_GAMEPAD_BUTTON_EAST, v->hosting ? "Close room" : "Leave", 1.0f};
+  float total = 0;
+  for (int i = 0; i < n; ++i) total += room_hint(&hints[i], pad, 0, 0, 1) + (i ? 40 : 0);
+  float hx = 640 - total * 0.5f;
+  const float hy = y + h - 34;
+  for (int i = 0; i < n; ++i) hx += room_hint(&hints[i], pad, hx, hy, 0) + 40;
+
+  if (toast) {
+    const float tw = ui_text_width(UI_FONT_BODY, S(20), toast) / M.k + 40;
+    UiBox b = {0xF0FFD23Cu, 0xF0E0A010u, 0, S(16), 0, 0, 0, 0};
+    ui_box(X(640 - tw * 0.5f), Y(y + h - 84), S(tw), S(32), &b);
+    draw_text(UI_FONT_BODY, 20, 0xFF141A2Au, 640, y + h - 68, UI_ALIGN_CENTER, toast);
   }
   ui_end();
 }

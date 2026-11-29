@@ -65,7 +65,8 @@ changed in the menu (Controls).
 | F10 | test switch: the operator menu (audits, adjustments, tests; move with the stick, select with a button) |
 
 ### Online play
-One player hosts, the others join, from the menu (Esc → Online) or the command line:
+One player opens a room and the others join it, from the menu (Esc → Online: Create Room, then
+Join Room with the code; the host starts the game when everyone is in) or the command line:
 ```bash
 nbashowtime --host                     # UDP port 7650
 nbashowtime --join HOST[:PORT] --bring ALICE

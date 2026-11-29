@@ -7,7 +7,16 @@ same state. This page covers how to play, how it works, the tools that check det
 what has been measured.
 
 ## Playing online
-One player hosts, the others join. From the in-game menu (Esc → Online), or from the command line:
+One player opens a room, the others join it. In the game: Esc → Online.
+- **Create Room** restarts into the waiting room. With a Lobby Server set, it shows a five-letter
+  room code (C, or Y on a gamepad, copies it); without one, this machine's address. The four
+  cabinet slots list who has joined, with their ping. Press Enter (A or Start) to start the game
+  once everyone is in; Esc (B) closes the room and goes back offline.
+- **Join Room** with the code (or, without a lobby, the host's address) typed in above it. A guest
+  sees the same room and waits for the host to start; Esc (B) leaves.
+- Up to three other machines can join. One that leaves before the start frees its slot.
+
+Or from the command line:
 ```bash
 nbashowtime --host                          # host on UDP port 7650, wait for one other machine
 nbashowtime --join 203.0.113.7              # join it (default port 7650; or HOST:PORT)
@@ -20,7 +29,8 @@ nbashowtime --lobby lobby.example.com --join KQXRT  # join by room code
 | `--join HOST[:PORT]` | join one |
 | `--join CODE` | join by room code (needs a lobby) |
 | `--lobby HOST[:PORT]` | lobby server for room codes (default port 7660; `off` for none). Default: Lobby Server on the Online page (`online_lobby` in settings.ini) |
-| `--guests N` | host: how many machines to wait for (1-3, default 1) |
+| `--wait-start` | host: the waiting room above (up to 3 machines, Enter starts); what Create Room uses |
+| `--guests N` | host without `--wait-start`: start as soon as this many machines joined (1-3, default 1) |
 | `--slot N` | cabinet player slot you want (1-4; default: the host gets 1, guests the first free one) |
 | `--players N` | controllers on this machine that play (couch players; default 1) |
 | `--delay N` | input delay in vblanks (default: from the ping) |
@@ -87,6 +97,8 @@ the records in a save.
   title. Nothing recovers from it.
 - **Testing:** `NBA_NET_LAG=ms` delays every packet sent and `NBA_NET_DROP=percent` drops that
   share. `NBA_NET_NO_PUNCH=1` makes a guest ignore punch answers, so it uses the lobby's relay.
+  `NBA_NET_START_AFTER=seconds` presses Start in a `--wait-start` room that long after the first
+  machine joins.
 
 ### The culling aspect ratio
 The widescreen patches (`runtime/src/widescreen.c`) widen the game's own visibility tests. That

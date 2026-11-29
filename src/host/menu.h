@@ -29,6 +29,12 @@ enum { MENU_ONLINE_HOST, MENU_ONLINE_JOIN, MENU_ONLINE_LEAVE };
    or "". Draws nothing if the UI can't be initialised. */
 void menu_draw_overlay(int win_w, int win_h, const char* banner, const char* hint, const char* corner);
 
+/* The online waiting room (netplay_wait_view), drawn over the held game frame: the room code
+   (or address), the four cabinet slots and who plays them, and what to press. `pad`: show
+   gamepad buttons rather than keys; `toast` a short note ("Room code copied"), or NULL. */
+struct NetWaitView;
+void menu_draw_room(int win_w, int win_h, const struct NetWaitView* v, int pad, const char* toast);
+
 /* Runs the menu until the player resumes (returns) or quits (host->quit). Returns -1 if the
    menu can't be drawn (no font / shader). */
 int menu_run(const MenuHost* host);

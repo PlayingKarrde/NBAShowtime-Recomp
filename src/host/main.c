@@ -39,7 +39,8 @@
 //                  --join CODE joins by room code through the lobby server (--lobby HOST[:PORT],
 //                  default port 7660, or online_lobby in settings.ini; "off" for none). With a
 //                  lobby, the host also gets a room code, so nobody needs to forward a port.
-//                  --guests N (host: machines to wait for, 1-3), --slot N (cabinet player
+//                  --guests N (host: machines to wait for, 1-3), --wait-start (host: a waiting
+//                  room for up to 3 machines; Enter / A starts the game, what the menu does), --slot N (cabinet player
 //                  slot wanted, 1-4), --players N (controllers on this machine that play),
 //                  --delay N (input delay in vblanks; default from the ping), --name NAME.
 //                  --bring NAME[:PIN] brings one of your saved player records (repeat per
@@ -118,6 +119,9 @@ static struct {
   int net_was_active;     /* to notice the connection dropping */
   uint64_t net_lost_ns;   /* when it dropped: "Connection lost" banner for a while */
   uint64_t net_present_ns; /* net_pump's last re-present */
+  int room_pad;           /* the waiting room shows gamepad buttons (the last input was a pad) */
+  char room_toast[64];
+  uint64_t room_toast_ns;
   int dump_window;        /* NBA_DUMP_WINDOW (tests): --dump writes the window, overlay included */
   /* records brought online (--bring): where they came from in our own save, and where they are
      in the session's image */
@@ -464,11 +468,40 @@ static void audio_summary(void) {
           A.dropped_bytes / per_ms, g_settings.audio_buffer_ms, A.ratio);
 }
 
+/* The waiting room (while connecting): copy the room code (or address) to the clipboard. */
+static void room_copy(void) {
+  NetWaitView v;
+  if (!netplay_wait_view(&v)) return;
+  const char* what = v.code[0] ? v.code : v.address;
+  if (!what[0] || !strncmp(what, "port ", 5)) return;
+  SDL_SetClipboardText(what);
+  snprintf(H.room_toast, sizeof H.room_toast, "%s copied", v.code[0] ? "Room code" : "Address");
+  H.room_toast_ns = SDL_GetTicksNS();
+}
+
+static void room_event(const SDL_Event* e) {
+  if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat) {
+    H.room_pad = 0;
+    if ((e->key.key == SDLK_RETURN || e->key.key == SDLK_KP_ENTER) && !(e->key.mod & SDL_KMOD_ALT)) netplay_request_start();
+    if (e->key.key == SDLK_C) room_copy();
+  } else if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+    H.room_pad = 1;
+    switch (e->gbutton.button) {
+      case SDL_GAMEPAD_BUTTON_SOUTH:
+      case SDL_GAMEPAD_BUTTON_START: netplay_request_start(); break;
+      case SDL_GAMEPAD_BUTTON_NORTH: room_copy(); break;
+      case SDL_GAMEPAD_BUTTON_EAST: H.menu_request = 1; break; /* leave */
+      default: break;
+    }
+  }
+}
+
 /* ---- per frame (called from the game's buffer swap) ---- */
 static void handle_events(void) {
   SDL_Event e;
   while (SDL_PollEvent(&e)) {
     input_event(&e);
+    if (H.net_connecting) room_event(&e);
     switch (e.type) {
       case SDL_EVENT_QUIT: quit(0); break;
       case SDL_EVENT_KEY_DOWN:
@@ -571,6 +604,9 @@ static char** g_argv;
 /* The online options (see the top of this file) and whether each takes a value. */
 static int online_arg(const char* a, const char* next) {
   if (!strcmp(a, "--host")) return next && next[0] >= '0' && next[0] <= '9' ? 2 : 1;
+  static const char* const flags[] = {"--wait-start"};
+  for (size_t i = 0; i < sizeof flags / sizeof flags[0]; ++i)
+    if (!strcmp(a, flags[i])) return 1;
   static const char* const with_value[] = {"--join", "--guests", "--slot", "--players", "--delay", "--name", "--bring"};
   for (size_t i = 0; i < sizeof with_value / sizeof with_value[0]; ++i)
     if (!strcmp(a, with_value[i])) return next ? 2 : 1;
@@ -649,13 +685,12 @@ static void menu_restart(void) {
 
 /* The menu's Online page: restart hosting / joining with the online settings, or offline. */
 static void menu_online(int what) {
-  static char port[16], guests[8], slot[8], delay[8], bring[24];
+  static char port[16], slot[8], delay[8], bring[24];
   const char* av[24];
   int n = 0;
   if (what == MENU_ONLINE_HOST) {
     snprintf(port, sizeof port, "%d", g_settings.net_port);
-    snprintf(guests, sizeof guests, "%d", g_settings.net_guests);
-    av[n++] = "--host", av[n++] = port, av[n++] = "--guests", av[n++] = guests;
+    av[n++] = "--host", av[n++] = port, av[n++] = "--wait-start"; /* the waiting room: Enter starts */
   } else if (what == MENU_ONLINE_JOIN) {
     av[n++] = "--join", av[n++] = g_settings.net_address;
   }
@@ -709,6 +744,12 @@ static void net_check_lost(void) {
 }
 
 static void draw_net_overlay(int ww, int wh) {
+  NetWaitView v;
+  if (H.net_connecting && netplay_wait_view(&v)) {
+    const int toast = H.room_toast_ns && SDL_GetTicksNS() - H.room_toast_ns < 2000000000ull;
+    menu_draw_room(ww, wh, &v, H.room_pad, toast ? H.room_toast : NULL);
+    return;
+  }
   const char *banner = NULL, *hint = NULL, *corner = NULL;
   if (H.net_status[0]) {
     banner = H.net_status;
@@ -1155,6 +1196,7 @@ int main(int argc, char** argv) {
     else if (ARG("--join")) H.online = 1, H.net.hosting = 0, H.net.join = next;
     else if (ARG("--lobby")) lobby_arg = next;
     else if (ARG("--guests")) H.net.guests = atoi(next);
+    else if (!strcmp(a, "--wait-start")) H.net.wait_start = 1;
     else if (ARG("--slot")) H.net.slot = atoi(next);
     else if (ARG("--players")) H.net.local_players = atoi(next);
     else if (ARG("--delay")) H.net.delay = atoi(next);
@@ -1328,7 +1370,7 @@ int main(int argc, char** argv) {
       if (hidden) quit(1);
       /* tell why, then carry on offline */
       char why[300];
-      const int known = !strncmp(H.net_status, "No answer", 9) || !strncmp(H.net_status, "The host refused", 16) ||
+      const int known = !strncmp(H.net_status, "No answer", 9) || !strncmp(H.net_status, "The host", 8) ||
                         !strncmp(H.net_status, "Lobby", 5);
       snprintf(why, sizeof why, "Could not start the online game%s%s\n\nThe game starts offline instead.", known ? ": " : " (see the console for details).",
                known ? H.net_status : "");

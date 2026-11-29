@@ -18,7 +18,8 @@
 // same packets, wrapped (xmit). The lockstep protocol doesn't know the difference.
 //
 // Testing: NBA_NET_DROP=percent drops sent packets, NBA_NET_LAG=ms delays them,
-// NBA_NET_NO_PUNCH=1 makes a guest ignore punch answers (so it falls back to the relay).
+// NBA_NET_NO_PUNCH=1 makes a guest ignore punch answers (so it falls back to the relay),
+// NBA_NET_START_AFTER=seconds starts a waiting room (--wait-start) that long after someone joins.
 #include "netplay.h"
 
 #include <math.h>
@@ -42,7 +43,7 @@
 #define TIMEOUT_NS 8000000000ull
 #define FRAME_MS (1000.0 / 57.0)
 
-enum { P_HELLO = 1, P_WELCOME, P_REJECT, P_SESSION, P_SESSION_ACK, P_INPUT, P_FRAMES, P_PING, P_PONG, P_HASH, P_PAUSE, P_BYE };
+enum { P_HELLO = 1, P_WELCOME, P_REJECT, P_SESSION, P_SESSION_ACK, P_INPUT, P_FRAMES, P_PING, P_PONG, P_HASH, P_PAUSE, P_BYE, P_ROSTER };
 
 typedef struct {
   int used, alive;
@@ -87,6 +88,12 @@ static struct {
   NetPumpFn pump;
   NetStatusFn status;
   char summary[128];
+  /* the waiting room (netplay_start) */
+  int connecting, start_requested, starting;
+  char status_text[160];
+  char wait_addr[64];     /* host: an address to give out; guest: what we join */
+  int roster_known, roster_n, roster_you;
+  struct { char name[16]; uint8_t slots; int ping_ms; } roster[4];
   /* test impairment */
   int drop_pct, lag_ms;
   uint32_t rng;
@@ -314,6 +321,7 @@ static void set_status(const char* fmt, ...) {
   va_start(ap, fmt);
   vsnprintf(buf, sizeof buf, fmt, ap);
   va_end(ap);
+  snprintf(N.status_text, sizeof N.status_text, "%s", buf);
   if (N.status) N.status(buf);
 }
 
@@ -344,6 +352,7 @@ static void drop_peer(Peer* p, const char* why) {
   p->alive = 0;
   fprintf(stderr, "netplay: %s %s\n", p->name[0] ? p->name : "a player", why);
   if (!N.hosting) {
+    if (N.connecting) { set_status("The host %s", !strcmp(why, "left the game") ? "closed the room" : why); return; }
     fprintf(stderr, "netplay: lost the host; carrying on offline\n");
     N.active = 0;
     set_status("");
@@ -351,7 +360,7 @@ static void drop_peer(Peer* p, const char* why) {
   }
   int any = 0;
   for (int i = 0; i < N.npeers; ++i) any |= N.peer[i].alive;
-  if (!any) {
+  if (!any && !N.connecting) {
     fprintf(stderr, "netplay: everyone left; carrying on offline\n");
     N.active = 0;
     set_status("");
@@ -521,6 +530,22 @@ static void handle_packet(const NetAddr* from, const uint8_t* b, int n) {
     case P_BYE:
       if (p) drop_peer(p, "left the game");
       return;
+    case P_ROSTER: { /* guest, in the waiting room: who is in it */
+      if (N.hosting || !p || N.active) return;
+      const int you = (int)r8(&r), cnt = (int)r8(&r);
+      if (cnt > 4) return;
+      struct { char name[16]; uint8_t slots; int ping_ms; } ro[4];
+      for (int i = 0; i < cnt; ++i) {
+        rstr(&r, ro[i].name, 16);
+        ro[i].slots = (uint8_t)r8(&r);
+        const uint32_t ping = r16(&r);
+        ro[i].ping_ms = ping == 0xFFFF ? -1 : (int)ping;
+      }
+      if (r.bad) return;
+      memcpy(N.roster, ro, sizeof ro);
+      N.roster_n = cnt, N.roster_you = you, N.roster_known = 1;
+      return;
+    }
     default: return;
   }
 }
@@ -766,6 +791,45 @@ static void service(int force_send) {
   lobby_tick(0);
 }
 
+/* host, in the waiting room: forget machines that left, so their slots and places free up */
+static void forget_gone(void) {
+  int k = 0;
+  for (int i = 0; i < N.npeers; ++i)
+    if (N.peer[i].alive) {
+      if (k != i) N.peer[k] = N.peer[i];
+      ++k;
+    }
+  for (int i = k; i < N.npeers; ++i) memset(&N.peer[i], 0, sizeof N.peer[i]);
+  N.npeers = k;
+}
+
+static uint8_t slot_mask(const int* slot, int n) {
+  uint8_t m = 0;
+  for (int i = 0; i < n; ++i) m |= (uint8_t)(1u << slot[i]);
+  return m;
+}
+
+/* host: tell each guest who is in the room (the host first) */
+static void send_roster(void) {
+  for (int to = 0; to < N.npeers; ++to) {
+    if (!N.peer[to].alive) continue;
+    Pkt k;
+    begin(&k, P_ROSTER);
+    w8(&k, (uint32_t)(to + 1));
+    w8(&k, (uint32_t)(N.npeers + 1));
+    wstr(&k, N.cfg.name, 16);
+    w8(&k, slot_mask(N.slot, N.nslots));
+    w16(&k, 0);
+    for (int i = 0; i < N.npeers; ++i) {
+      const Peer* p = &N.peer[i];
+      wstr(&k, p->name, 16);
+      w8(&k, slot_mask(p->slot, p->nslots));
+      w16(&k, p->rtt_n ? (uint32_t)(p->rtt < 65000 ? p->rtt + 0.5 : 65000) : 0xFFFFu);
+    }
+    send_to(&N.peer[to], &k);
+  }
+}
+
 static int auto_delay(void) {
   double worst = 0;
   for (int i = 0; i < N.npeers; ++i)
@@ -812,6 +876,7 @@ int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStat
   N.rng = (uint32_t)SDL_GetTicksNS() | 1;
   if (getenv("NBA_NET_DROP")) N.drop_pct = atoi(getenv("NBA_NET_DROP"));
   if (getenv("NBA_NET_LAG")) N.lag_ms = atoi(getenv("NBA_NET_LAG"));
+  if (N.cfg.wait_start) N.cfg.guests = MAX_GUESTS;
   if (N.cfg.guests < 1) N.cfg.guests = 1;
   if (N.cfg.guests > MAX_GUESTS) N.cfg.guests = MAX_GUESTS;
   if (N.cfg.local_players < 1) N.cfg.local_players = 1;
@@ -819,6 +884,7 @@ int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStat
   N.sock = net_open(N.hosting ? cfg->port : 0);
   if (N.sock < 0) { fprintf(stderr, "netplay: cannot open UDP port %u (in use?)\n", N.hosting ? cfg->port : 0); return -1; }
   N.started = 1;
+  N.connecting = 1;
   char code[NETPLAY_CODE_LEN + 1] = "";
   const int by_code = !N.hosting && netplay_room_code(cfg->join, code);
   if (by_code && !(cfg->lobby && cfg->lobby[0])) {
@@ -836,8 +902,20 @@ int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStat
     take_slots(&me, cfg->slot ? cfg->slot : 1, N.cfg.local_players);
     N.nslots = me.nslots;
     memcpy(N.slot, me.slot, sizeof N.slot);
-    fprintf(stderr, "netplay: hosting on UDP port %u, waiting for %d player%s\n", cfg->port, N.cfg.guests, N.cfg.guests > 1 ? "s" : "");
-    uint64_t last_pump = 0, session_last = 0;
+    if (N.cfg.wait_start) fprintf(stderr, "netplay: hosting on UDP port %u: a room for up to %d more machines\n", cfg->port, MAX_GUESTS);
+    else fprintf(stderr, "netplay: hosting on UDP port %u, waiting for %d player%s\n", cfg->port, N.cfg.guests, N.cfg.guests > 1 ? "s" : "");
+    {
+      /* the address the others can use: ours on this network (connecting a UDP socket sends nothing) */
+      NetAddr out = {0x08080808u, 53};
+      uint32_t ip = 0;
+      if (net_local_ip(&out, &ip) == 0 && ip) {
+        NetAddr me = {ip, cfg->port};
+        net_addr_str(&me, N.wait_addr, sizeof N.wait_addr);
+      } else snprintf(N.wait_addr, sizeof N.wait_addr, "port %u", cfg->port);
+    }
+    uint64_t last_pump = 0, session_last = 0, roster_last = 0, join_t0 = 0;
+    /* tests: NBA_NET_START_AFTER=seconds presses Start that long after the first machine joins */
+    const double start_after = N.cfg.wait_start && getenv("NBA_NET_START_AFTER") ? atof(getenv("NBA_NET_START_AFTER")) : 0;
     int sent_session = 0;
     uint64_t session_t0 = 0;
     for (;;) {
@@ -845,17 +923,23 @@ int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStat
       const uint64_t now = SDL_GetTicksNS();
       int joined = 0, measured = 1, acked = 1;
       lobby_tick(!sent_session);
+      if (!sent_session) forget_gone();
       for (int i = 0; i < N.npeers; ++i) {
         Peer* p = &N.peer[i];
         if (!p->alive) continue;
-        joined++;
         if (now - p->heard_ns > TIMEOUT_NS) { fprintf(stderr, "netplay: %s stopped answering\n", p->name); p->alive = 0; continue; }
+        joined++;
         if (now - p->ping_ns > 100000000ull) send_ping(p);
         measured &= p->rtt_n >= 5;
         acked &= p->session_acked;
       }
+      if (!sent_session && now - roster_last > 300000000ull) { send_roster(); roster_last = now; }
+      if (!joined) N.start_requested = 0, join_t0 = 0; /* everyone left: a new arrival doesn't start it at once */
+      else if (!join_t0) join_t0 = now;
+      if (start_after && join_t0 && now - join_t0 > (uint64_t)(start_after * 1e9)) N.start_requested = 1; /* tests */
+      const int go = N.cfg.wait_start ? N.start_requested && joined > 0 : joined == N.cfg.guests;
       if (!sent_session) {
-        if (joined == N.cfg.guests && measured) {
+        if (go && measured) {
           N.s.clock = (int64_t)time(NULL);
           N.s.dip = cfg->dip;
           N.s.aspect = cfg->aspect;
@@ -887,7 +971,18 @@ int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStat
             }
           }
           sent_session = 1;
+          N.starting = 1;
           session_t0 = now;
+        } else if (N.cfg.wait_start) {
+          if (go) set_status("Measuring the connection");
+          else if (L.on && !L.code[0] && !L.error[0]) set_status("Getting a room code");
+          else if (!joined) set_status("Waiting for players to join");
+          else {
+            int players = 0;
+            for (int i = 0; i < N.npeers; ++i) players += N.peer[i].alive ? N.peer[i].nslots : 0;
+            if (joined == MAX_GUESTS) set_status("The room is full: start the game");
+            else set_status("%d player%s joined: start when everyone is in", players, players == 1 ? "" : "s");
+          }
         } else if (joined == N.cfg.guests)
           set_status(L.code[0] ? "Room code: %s\nMeasuring the connection" : "Measuring the connection", L.code);
         else if (L.code[0])
@@ -921,6 +1016,7 @@ int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStat
     } else {
       if (net_resolve(cfg->join, NETPLAY_DEFAULT_PORT, &h->addr) != 0) { fprintf(stderr, "netplay: cannot find %s\n", cfg->join); return -1; }
       net_addr_str(&h->addr, a, sizeof a);
+      snprintf(N.wait_addr, sizeof N.wait_addr, "%s", cfg->join);
     }
     N.npeers = 1;
     fprintf(stderr, "netplay: joining %s\n", a);
@@ -953,7 +1049,7 @@ int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStat
         set_status("No answer from %s", a);
         return -1;
       }
-      set_status(h->session_acked ? "Connected: waiting for the host to start" : "Joining %s", a);
+      set_status(h->session_acked ? "In the room: waiting for the host to start" : "Joining %s", a);
       if (now - last_pump > 10000000ull) { if (N.pump) N.pump(); last_pump = now; }
       SDL_Delay(1);
     }
@@ -967,6 +1063,7 @@ int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStat
       if ((N.s.human_slots & ~N.s.my_slots) & (1u << s)) h->slot[h->nslots++] = s;
   }
   N.active = 1;
+  N.connecting = 0;
   begin_lockstep();
   make_summary();
   fprintf(stderr, "netplay: game on: you play %s; input delay %d vblank%s (%.0f ms); culling aspect %.2f\n",
@@ -977,6 +1074,55 @@ int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStat
 }
 
 int netplay_active(void) { return N.active; }
+
+int netplay_wait_view(NetWaitView* v) {
+  memset(v, 0, sizeof *v);
+  if (!N.connecting) return 0;
+  v->hosting = N.hosting;
+  v->wait_start = N.cfg.wait_start;
+  snprintf(v->code, sizeof v->code, "%s", L.code);
+  snprintf(v->address, sizeof v->address, "%s", N.wait_addr);
+  snprintf(v->status, sizeof v->status, "%s", N.status_text);
+  v->starting = N.starting;
+  if (N.hosting) {
+    v->known = 1;
+    snprintf(v->player[0].name, 16, "%s", N.cfg.name);
+    v->player[0].slots = slot_mask(N.slot, N.nslots);
+    v->player[0].you = v->player[0].host = 1;
+    v->nplayers = 1;
+    for (int i = 0; i < N.npeers && v->nplayers < 4; ++i) {
+      const Peer* p = &N.peer[i];
+      if (!p->alive) continue;
+      snprintf(v->player[v->nplayers].name, 16, "%s", p->name);
+      v->player[v->nplayers].slots = slot_mask(p->slot, p->nslots);
+      v->player[v->nplayers].ping_ms = p->rtt_n ? (int)(p->rtt + 0.5) : -1;
+      v->nplayers++;
+    }
+    v->can_start = N.cfg.wait_start && !N.starting && v->nplayers > 1;
+  } else if (N.roster_known) {
+    v->known = 1;
+    v->nplayers = N.roster_n;
+    for (int i = 0; i < N.roster_n; ++i) {
+      snprintf(v->player[i].name, 16, "%s", N.roster[i].name);
+      v->player[i].slots = N.roster[i].slots;
+      v->player[i].ping_ms = N.roster[i].ping_ms;
+      v->player[i].host = i == 0;
+      v->player[i].you = i == N.roster_you;
+    }
+    /* our own ping to the host is the one that matters to us */
+    if (N.roster_you > 0 && N.roster_you < 4) v->player[0].ping_ms = N.peer[0].rtt_n ? (int)(N.peer[0].rtt + 0.5) : -1;
+  }
+  if (!N.hosting) {
+    /* the code being joined, if it is one */
+    char c[NETPLAY_CODE_LEN + 1];
+    if (N.cfg.join && netplay_room_code(N.cfg.join, c)) snprintf(v->code, sizeof v->code, "%s", c);
+  }
+  return 1;
+}
+
+void netplay_request_start(void) {
+  if (N.connecting && N.hosting && N.cfg.wait_start) N.start_requested = 1;
+}
 
 void netplay_frame(uint64_t vblank, InputFrame* io) {
   if (!N.active) return;
