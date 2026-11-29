@@ -574,6 +574,7 @@ static void lobby_packet(const NetAddr* from, const uint8_t* b, int n) {
       for (int i = 0; i < NETPLAY_CODE_LEN; ++i) code[i] = (char)r8(&r);
       if (r.bad || !N.hosting) return;
       L.token = token, L.room = room;
+      L.error[0] = 0; /* it answers after all */
       if (strcmp(code, L.code)) {
         snprintf(L.code, sizeof L.code, "%s", code);
         fprintf(stderr, "netplay: room code %s: the others join with it\n", L.code);
@@ -914,6 +915,7 @@ int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStat
       } else snprintf(N.wait_addr, sizeof N.wait_addr, "port %u", cfg->port);
     }
     uint64_t last_pump = 0, session_last = 0, roster_last = 0, join_t0 = 0;
+    const uint64_t host_t0 = SDL_GetTicksNS();
     /* tests: NBA_NET_START_AFTER=seconds presses Start that long after the first machine joins */
     const double start_after = N.cfg.wait_start && getenv("NBA_NET_START_AFTER") ? atof(getenv("NBA_NET_START_AFTER")) : 0;
     int sent_session = 0;
@@ -934,6 +936,10 @@ int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStat
         acked &= p->session_acked;
       }
       if (!sent_session && now - roster_last > 300000000ull) { send_roster(); roster_last = now; }
+      if (L.on && !L.code[0] && !L.error[0] && now - host_t0 > 8000000000ull) { /* keeps asking meanwhile */
+        snprintf(L.error, sizeof L.error, "the lobby server isn't answering");
+        fprintf(stderr, "netplay: no answer from the lobby %s: others can still join by address\n", N.cfg.lobby);
+      }
       if (!joined) N.start_requested = 0, join_t0 = 0; /* everyone left: a new arrival doesn't start it at once */
       else if (!join_t0) join_t0 = now;
       if (start_after && join_t0 && now - join_t0 > (uint64_t)(start_after * 1e9)) N.start_requested = 1; /* tests */
@@ -976,6 +982,7 @@ int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStat
         } else if (N.cfg.wait_start) {
           if (go) set_status("Measuring the connection");
           else if (L.on && !L.code[0] && !L.error[0]) set_status("Getting a room code");
+          else if (!joined && L.on && !L.code[0]) set_status("No room code: waiting for players on this network");
           else if (!joined) set_status("Waiting for players to join");
           else {
             int players = 0;
@@ -1084,6 +1091,8 @@ int netplay_wait_view(NetWaitView* v) {
   snprintf(v->address, sizeof v->address, "%s", N.wait_addr);
   snprintf(v->status, sizeof v->status, "%s", N.status_text);
   v->starting = N.starting;
+  v->lobby_on = L.on;
+  if (N.hosting && !L.code[0]) snprintf(v->lobby_error, sizeof v->lobby_error, "%s", L.error);
   if (N.hosting) {
     v->known = 1;
     snprintf(v->player[0].name, 16, "%s", N.cfg.name);

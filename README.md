@@ -85,15 +85,14 @@ changed in the menu (Controls).
 One player opens a room and the others join it, from the menu (Esc → Online: Create Room, then
 Join Room with the code; the host starts the game when everyone is in) or the command line:
 ```bash
-nbashowtime --host                     # UDP port 7650
-nbashowtime --join HOST[:PORT] --bring ALICE
+nbashowtime --host --wait-start        # a room, with a code from the built-in lobby
+nbashowtime --join KQXRT --bring ALICE
 ```
-With a lobby server (`tools/lobby/nbalobby.c`, set as Lobby Server on the Online page or with
-`--lobby HOST[:PORT]`), the host gets a five-letter room code and the others join with
-`--join CODE`. The lobby connects the machines directly through their routers when it can, and
-relays the game's packets when it can't, so nobody forwards a port. Without a lobby, the host's
-port must be reachable: on the same network, over a VPN such as Tailscale, or forwarded on the
-host's router. Each player keeps their own display and controls, and the host's
+The lobby server built into the game (`tools/lobby/nbalobby.c`) hands out the room codes,
+connects the machines directly through their routers when it can, and relays the game's packets
+when it can't, so nobody forwards a port. Connection on the Online page can pick your own lobby
+instead, or none: then the others join by the host's address (on the same network, over a VPN
+such as Tailscale, or with the host's port forwarded). Each player keeps their own display and controls, and the host's
 game adjustments apply to everyone. `--bring` adds one of your saved player records to the game.
 You enter it there with PIN 0000, and its new stats go back into your own save when you quit. See
 [docs/netplay.md](docs/netplay.md) for all options and how it works.

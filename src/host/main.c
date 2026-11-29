@@ -1297,8 +1297,8 @@ int main(int argc, char** argv) {
     if (!H.net.guests) H.net.guests = 1;
     if (!H.net.local_players) H.net.local_players = 1;
     if (!H.net.name[0]) snprintf(H.net.name, sizeof H.net.name, "%s", H.net.hosting ? "Host" : "Guest");
-    H.net.lobby = lobby_arg ? lobby_arg : g_settings.net_lobby;
-    if (!SDL_strcasecmp(H.net.lobby, "off") || !SDL_strcasecmp(H.net.lobby, "none")) H.net.lobby = NULL;
+    H.net.lobby = lobby_arg ? lobby_arg : settings_lobby();
+    if (H.net.lobby && (!SDL_strcasecmp(H.net.lobby, "off") || !SDL_strcasecmp(H.net.lobby, "none"))) H.net.lobby = NULL;
   }
   ReplayHeader rh = {0};
   if (H.replay_path) {

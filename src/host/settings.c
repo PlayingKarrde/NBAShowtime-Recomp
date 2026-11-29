@@ -15,6 +15,11 @@
 
 #include <SDL3/SDL.h>
 
+/* the lobby server built in (CMake NBA_DEFAULT_LOBBY) */
+#ifndef NBA_DEFAULT_LOBBY
+#define NBA_DEFAULT_LOBBY ""
+#endif
+
 Settings g_settings;
 Settings g_settings_at_boot;
 static Settings g_file;      /* the values in the file (for fields overridden on the command line) */
@@ -63,6 +68,7 @@ void settings_defaults(Settings* s) {
   memset(s, 0, sizeof *s);
   s->free_play = 1;
   s->four_player = 1;
+  s->skip_boot_screen = 1;
   s->fullscreen = 0;
   s->aspect = 0.0f;
   s->render_scale = 0.0f;
@@ -76,6 +82,7 @@ void settings_defaults(Settings* s) {
   snprintf(s->net_name, sizeof s->net_name, "Player");
   s->net_port = 7650;
   s->net_guests = 1;
+  s->net_conn = -1; /* not in the file yet: settings_load decides */
   s->net_show_info = 1;
 }
 
@@ -106,6 +113,7 @@ static int on_off(const char* v) {
 static void parse_line(Settings* s, char* key, char* val) {
   if (!strcmp(key, "free_play")) s->free_play = on_off(val);
   else if (!strcmp(key, "cabinet_players")) s->four_player = atoi(val) == 4;
+  else if (!strcmp(key, "skip_boot_screen")) s->skip_boot_screen = on_off(val);
   else if (!strcmp(key, "fullscreen")) s->fullscreen = on_off(val);
   else if (!strcmp(key, "aspect")) {
     float a = 0, b = 0;
@@ -125,6 +133,8 @@ static void parse_line(Settings* s, char* key, char* val) {
   else if (!strcmp(key, "online_guests")) s->net_guests = SDL_clamp(atoi(val), 1, 3);
   else if (!strcmp(key, "online_address")) snprintf(s->net_address, sizeof s->net_address, "%s", val);
   else if (!strcmp(key, "online_lobby")) snprintf(s->net_lobby, sizeof s->net_lobby, "%s", val);
+  else if (!strcmp(key, "online_connection"))
+    s->net_conn = !SDL_strcasecmp(val, "direct") ? NET_CONN_DIRECT : !SDL_strcasecmp(val, "custom") ? NET_CONN_CUSTOM : NET_CONN_LOBBY;
   else if (!strcmp(key, "online_slot")) s->net_slot = !SDL_strcasecmp(val, "any") ? 0 : SDL_clamp(atoi(val), 0, 4);
   else if (!strcmp(key, "online_delay")) s->net_delay = !SDL_strcasecmp(val, "auto") ? 0 : SDL_clamp(atoi(val), 0, 10);
   else if (!strcmp(key, "online_bring")) snprintf(s->net_bring, sizeof s->net_bring, "%s", val);
@@ -171,6 +181,16 @@ const char* settings_path(void) {
   return g_path;
 }
 
+const char* settings_default_lobby(void) { return NBA_DEFAULT_LOBBY; }
+
+const char* settings_lobby(void) {
+  switch (g_settings.net_conn) {
+    case NET_CONN_CUSTOM: return g_settings.net_lobby[0] ? g_settings.net_lobby : NULL;
+    case NET_CONN_DIRECT: return NULL;
+    default: return NBA_DEFAULT_LOBBY[0] ? NBA_DEFAULT_LOBBY : NULL;
+  }
+}
+
 const char* settings_dir(void) {
   static char dir[1200];
   snprintf(dir, sizeof dir, "%s", settings_path());
@@ -199,6 +219,13 @@ void settings_load(void) {
     }
     fclose(f);
   }
+  if (g_settings.net_conn < 0) {
+    /* files from before online_connection: a lobby typed in is a custom one, "off" meant none */
+    const char* l = g_settings.net_lobby;
+    if (!SDL_strcasecmp(l, "off") || !SDL_strcasecmp(l, "none")) g_settings.net_conn = NET_CONN_DIRECT, g_settings.net_lobby[0] = 0;
+    else if (l[0] && strcmp(l, NBA_DEFAULT_LOBBY)) g_settings.net_conn = NET_CONN_CUSTOM;
+    else g_settings.net_conn = NET_CONN_LOBBY;
+  }
   g_file = g_settings;
 }
 
@@ -215,7 +242,8 @@ void settings_save(void) {
   FILE* f = fopen(settings_path(), "wb");
   if (!f) { fprintf(stderr, "cannot write settings to %s\n", settings_path()); return; }
   fprintf(f, "# NBA Showtime Recomp settings (also changed from the in-game menu: Esc, or L3+R3)\n\n");
-  fprintf(f, "[gameplay]\nfree_play = %s\ncabinet_players = %d\n\n", s.free_play ? "on" : "off", s.four_player ? 4 : 2);
+  fprintf(f, "[gameplay]\nfree_play = %s\ncabinet_players = %d\nskip_boot_screen = %s\n\n", s.free_play ? "on" : "off",
+          s.four_player ? 4 : 2, s.skip_boot_screen ? "on" : "off");
   fprintf(f, "[video]\nfullscreen = %s\n", s.fullscreen ? "on" : "off");
   {
     /* The menu's ratios by name (as launchers write them too), anything else as a number. */
@@ -258,8 +286,11 @@ void settings_save(void) {
     fputc('\n', f);
   }
   /* the record's PIN is never written */
-  fprintf(f, "\n[online]\nonline_name = %s\nonline_port = %d\nonline_guests = %d\nonline_address = %s\nonline_lobby = %s\n",
-          s.net_name, s.net_port, s.net_guests, s.net_address, s.net_lobby);
+  static const char* const conn[NET_CONN_COUNT] = {"lobby", "custom", "direct"};
+  fprintf(f, "\n[online]\nonline_name = %s\nonline_port = %d\nonline_guests = %d\nonline_address = %s\n", s.net_name,
+          s.net_port, s.net_guests, s.net_address);
+  fprintf(f, "online_connection = %s\nonline_lobby = %s\n", conn[s.net_conn >= 0 && s.net_conn < NET_CONN_COUNT ? s.net_conn : 0],
+          s.net_lobby);
   if (s.net_slot) fprintf(f, "online_slot = %d\n", s.net_slot);
   else fprintf(f, "online_slot = any\n");
   if (s.net_delay) fprintf(f, "online_delay = %d\n", s.net_delay);

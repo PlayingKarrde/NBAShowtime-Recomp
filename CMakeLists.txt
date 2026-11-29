@@ -62,6 +62,10 @@ add_custom_command(
 set(HOST_SOURCES src/host/main.c src/host/renderer_gl.c src/host/input.c src/host/settings.c src/host/menu.c src/host/replay.c
     src/host/netplay.c src/host/net_udp.c src/host/cmos_image.c
     src/host/ui_gl.c ${CMAKE_BINARY_DIR}/menu_assets.c)
+# The lobby server online games use unless the player picks another (Online page, Connection).
+# An address or host name, with ":port" if not 7660; empty for none.
+set(NBA_DEFAULT_LOBBY "198.84.94.126" CACHE STRING "Built-in lobby server for online play (empty = none)")
+set_source_files_properties(src/host/settings.c PROPERTIES COMPILE_DEFINITIONS "NBA_DEFAULT_LOBBY=\"${NBA_DEFAULT_LOBBY}\"")
 # Guest float semantics: no FMA contraction (R5000 madd.s is unfused), no strict aliasing games.
 set(GAME_CODE_OPTIONS -ffp-contract=off -fno-strict-aliasing -Wno-unused-label -Wno-unused-parameter
     -Wno-tautological-compare) # NaN tests (x != x)

@@ -33,9 +33,9 @@ static const char* const k_page_names[PAGE_COUNT] = {"GAMEPLAY", "GRAPHICS", "AU
 #define MENU_PAGE_TABS 0
 #endif
 
-enum { R_FREE_PLAY, R_CABINET, R_RESTART, R_DISPLAY, R_ASPECT, R_RES, R_VSYNC, R_FILTER, R_VOLUME, R_MUTE_BG, R_DEVICE, R_BIND, R_DEADZONE, R_RESET,
+enum { R_FREE_PLAY, R_CABINET, R_SKIP_BOOT, R_RESTART, R_DISPLAY, R_ASPECT, R_RES, R_VSYNC, R_FILTER, R_VOLUME, R_MUTE_BG, R_DEVICE, R_BIND, R_DEADZONE, R_RESET,
        R_NET_NAME, R_NET_PORT, R_NET_GUESTS, R_NET_HOST, R_NET_ADDRESS, R_NET_JOIN, R_NET_SLOT, R_NET_DELAY, R_NET_BRING, R_NET_PIN,
-       R_NET_INFO, R_NET_STATUS, R_NET_LEAVE, R_NET_LOBBY };
+       R_NET_INFO, R_NET_STATUS, R_NET_LEAVE, R_NET_LOBBY, R_NET_CONN };
 enum { K_CHOICE, K_TOGGLE, K_SLIDER, K_BIND, K_ACTION, K_TEXT, K_INFO };
 typedef struct {
   int id, arg, kind;
@@ -132,6 +132,7 @@ static int build_rows(int page, Row* r) {
     case PAGE_GAMEPLAY:
       r[n++] = (Row){R_FREE_PLAY, 0, K_TOGGLE};
       r[n++] = (Row){R_CABINET, 0, K_CHOICE};
+      r[n++] = (Row){R_SKIP_BOOT, 0, K_TOGGLE};
       if (restart_pending()) r[n++] = (Row){R_RESTART, 0, K_ACTION};
       break;
     case PAGE_VIDEO:
@@ -165,8 +166,9 @@ static int build_rows(int page, Row* r) {
         r[n++] = (Row){R_NET_BRING, 0, K_TEXT};
         r[n++] = (Row){R_NET_PIN, 0, K_TEXT};
         r[n++] = (Row){R_NET_DELAY, 0, K_CHOICE};
-        r[n++] = (Row){R_NET_LOBBY, 0, K_TEXT};
-        r[n++] = (Row){R_NET_PORT, 0, K_TEXT};
+        r[n++] = (Row){R_NET_CONN, 0, K_CHOICE};
+        if (g_settings.net_conn == NET_CONN_CUSTOM) r[n++] = (Row){R_NET_LOBBY, 0, K_TEXT};
+        if (g_settings.net_conn == NET_CONN_DIRECT) r[n++] = (Row){R_NET_PORT, 0, K_TEXT};
       }
       r[n++] = (Row){R_NET_INFO, 0, K_TOGGLE};
       break;
@@ -178,6 +180,7 @@ static const char* row_label(const Row* r) {
   switch (r->id) {
     case R_FREE_PLAY: return "Free Play";
     case R_CABINET: return "Cabinet";
+    case R_SKIP_BOOT: return "Skip Boot Screen";
     case R_RESTART: return "Restart Game to Apply";
     case R_DISPLAY: return "Display Mode";
     case R_ASPECT: return "Aspect Ratio";
@@ -194,8 +197,9 @@ static const char* row_label(const Row* r) {
     case R_NET_PORT: return "Host Port";
     case R_NET_GUESTS: return "Wait For";
     case R_NET_HOST: return "Create Room";
-    case R_NET_ADDRESS: return g_settings.net_lobby[0] ? "Room Code" : "Host Address";
+    case R_NET_ADDRESS: return settings_lobby() ? "Room Code" : "Host Address";
     case R_NET_LOBBY: return "Lobby Server";
+    case R_NET_CONN: return "Connection";
     case R_NET_JOIN: return "Join Room";
     case R_NET_SLOT: return "Your Player Slot";
     case R_NET_DELAY: return "Input Delay";
@@ -216,6 +220,9 @@ static const char* row_help(const Row* r) {
     case R_CABINET:
       return "A 4-player cabinet lets players 3 and 4 join in; a 2-player cabinet has two sets of controls. "
              "Takes effect when the game restarts.";
+    case R_SKIP_BOOT:
+      return "Fast-forward through the version and sound test screen at startup. The tests still run. "
+             "Online games always show it.";
     case R_RESTART: return "Restart now to use the new cabinet settings. Any game in progress will be lost.";
     case R_DISPLAY: return "Play in a window or fill the whole screen. F11 or Alt+Enter also switch.";
     case R_ASPECT:
@@ -245,9 +252,9 @@ static const char* row_help(const Row* r) {
     case R_NET_PIN: {
       static char buf[320];
       const char* what = r->id == R_NET_NAME ? "Shown to the other players."
-                       : r->id == R_NET_PORT ? "The UDP port to host on (7650 by default). With a lobby server you get a room code instead of forwarding it."
+                       : r->id == R_NET_PORT ? "The UDP port to host on (7650 by default). Over the internet, forward it to this machine on your router."
                        : r->id == R_NET_ADDRESS ? "The code on the host's screen (5 letters). Without a lobby server, the host's address instead: 192.168.1.20 or example.com:7651."
-                       : r->id == R_NET_LOBBY ? "Optional: a lobby server (tools/lobby) for room codes, so nobody forwards a port: lobby.example.com or HOST:PORT."
+                       : r->id == R_NET_LOBBY ? "Your own lobby server (tools/lobby/nbalobby.c): lobby.example.com, or HOST:PORT if not on port 7660."
                        : r->id == R_NET_BRING ? "Optional: the initials of one of your saved player records. Enter it in the game with PIN 0000; its new stats come back to your save."
                                               : "Only needed when several of your records have these initials. Never saved.";
       if (M.editing)
@@ -257,10 +264,13 @@ static const char* row_help(const Row* r) {
     }
     case R_NET_GUESTS: return "How many other machines must join before the game starts (up to 3; each can have several players).";
     case R_NET_HOST:
-      return g_settings.net_lobby[0] ? "Open a room and get a code to give the others. Start the game when everyone is in. Any game in progress will be lost."
-                                     : "Open a room the others join with your address (set a Lobby Server below for a room code instead). Any game in progress will be lost.";
+      return settings_lobby() ? "Open a room and get a five-letter code to give the others. Start the game when everyone is in. Any game in progress will be lost."
+                              : "Open a room the others join with your address: on the same network, or with your port forwarded or a VPN. Any game in progress will be lost.";
+    case R_NET_CONN:
+      return "Built-in Lobby: room codes, nothing to set up. Custom Lobby: your own server. "
+             "Direct: by address (same network, port forwarding or a VPN).";
     case R_NET_JOIN:
-      return g_settings.net_lobby[0] ? "Join the room with the code above. You wait in the room until the host starts. Any game in progress will be lost."
+      return settings_lobby() ? "Join the room with the code above. You wait in the room until the host starts. Any game in progress will be lost."
                                      : "Join the host at the address above. You wait in the room until the host starts. Any game in progress will be lost.";
     case R_NET_SLOT: return "The cabinet player slot you want. Any takes the first free one; the host settles clashes.";
     case R_NET_DELAY:
@@ -393,6 +403,15 @@ static void choice_value(const Row* r, char* out, size_t n, int* index, int* cou
       *index = g_settings.net_guests - 1;
       *count = 3;
       break;
+    case R_NET_CONN: {
+      static const char* const names[NET_CONN_COUNT] = {"Built-in Lobby", "Custom Lobby", "Direct (by Address)"};
+      const int c = g_settings.net_conn >= 0 && g_settings.net_conn < NET_CONN_COUNT ? g_settings.net_conn : 0;
+      if (c == NET_CONN_LOBBY && !settings_default_lobby()[0]) snprintf(out, n, "Built-in Lobby (none)");
+      else snprintf(out, n, "%s", names[c]);
+      *index = c;
+      *count = NET_CONN_COUNT;
+      break;
+    }
     case R_NET_SLOT:
       if (g_settings.net_slot) snprintf(out, n, "Player %d", g_settings.net_slot);
       else snprintf(out, n, "Any");
@@ -411,7 +430,7 @@ static void choice_value(const Row* r, char* out, size_t n, int* index, int* cou
 
 static int* toggle_ptr(const Row* r) {
   return r->id == R_VSYNC ? &g_settings.vsync : r->id == R_MUTE_BG ? &g_settings.mute_unfocused
-         : r->id == R_FREE_PLAY ? &g_settings.free_play : r->id == R_NET_INFO ? &g_settings.net_show_info : NULL;
+         : r->id == R_FREE_PLAY ? &g_settings.free_play : r->id == R_SKIP_BOOT ? &g_settings.skip_boot_screen : r->id == R_NET_INFO ? &g_settings.net_show_info : NULL;
 }
 
 static int slider_value(const Row* r, int* lo, int* hi, int* step) {
@@ -493,6 +512,7 @@ static void change(const Row* r, int dir, int wrap) {
       return; /* not a setting */
     case R_NET_GUESTS: g_settings.net_guests = j + 1; break;
     case R_NET_SLOT: g_settings.net_slot = j; break;
+    case R_NET_CONN: g_settings.net_conn = j; break;
     case R_NET_DELAY: g_settings.net_delay = j; break;
   }
   M.dirty = 1;
@@ -714,9 +734,9 @@ static void activate(const Row* r) {
       }
       if ((r->id == R_NET_HOST || r->id == R_NET_JOIN || r->id == R_NET_LEAVE) && M.host->online) {
         char code[NETPLAY_CODE_LEN + 1];
-        if (r->id == R_NET_JOIN && !g_settings.net_address[0]) { toast(g_settings.net_lobby[0] ? "Type in the room code first" : "Type in the host's address first"); break; }
-        if (r->id == R_NET_JOIN && netplay_room_code(g_settings.net_address, code) && !g_settings.net_lobby[0]) {
-          toast("Room codes need a Lobby Server (further down)");
+        if (r->id == R_NET_JOIN && !g_settings.net_address[0]) { toast(settings_lobby() ? "Type in the room code first" : "Type in the host's address first"); break; }
+        if (r->id == R_NET_JOIN && netplay_room_code(g_settings.net_address, code) && !settings_lobby()) {
+          toast("Room codes need a lobby: set Connection to a lobby (further down)");
           break;
         }
         if (r->id == R_NET_JOIN && netplay_room_code(g_settings.net_address, code)) snprintf(g_settings.net_address, sizeof g_settings.net_address, "%s", code);
@@ -1281,7 +1301,7 @@ static void draw_textfield(const Row* r, int sel, float xl, float xr, float cy, 
   }
   if (v[0]) draw_text(UI_FONT_BODY, px, ui_alpha(C_WHITE, alpha), tx, cy, UI_ALIGN_LEFT, v);
   else if (!editing) {
-    const char* ph = r->id != R_NET_ADDRESS ? "None" : g_settings.net_lobby[0] ? "e.g. KQXRT" : "e.g. 192.168.1.20";
+    const char* ph = r->id != R_NET_ADDRESS ? "None" : settings_lobby() ? "e.g. KQXRT" : "e.g. 192.168.1.20";
     draw_text(UI_FONT_BODY, px, ui_alpha(C_DIM, alpha * 0.8f), tx, cy, UI_ALIGN_LEFT, ph);
   }
   if (editing) {
@@ -1688,12 +1708,16 @@ void menu_draw_room(int ww, int wh, const NetWaitView* v, int pad, const char* t
     }
     if (v->hosting) draw_text(UI_FONT_BODY, 20, 0xFFE0E6F2u, 640, cy0 + 136, UI_ALIGN_CENTER, "Give this code to the others: they enter it on the Online page and Join Room.");
   } else if (v->hosting) {
-    const int pending = !strncmp(v->status, "Getting", 7);
-    draw_text(UI_FONT_BODY, 18, C_DIM, 640, cy0, UI_ALIGN_CENTER, pending ? "ROOM CODE" : "YOUR ADDRESS");
+    const int pending = v->lobby_on && !v->lobby_error[0];
+    draw_text(UI_FONT_BODY, 18, v->lobby_error[0] ? 0xFFFF9A90u : C_DIM, 640, cy0, UI_ALIGN_CENTER,
+              pending ? "ROOM CODE" : v->lobby_error[0] ? "NO ROOM CODE" : "YOUR ADDRESS ON THIS NETWORK");
     if (pending) pulse_dots(640, cy0 + 64, now);
     else draw_label(46, C_WHITE, 1.0f, 640, cy0 + 64, UI_ALIGN_CENTER, v->address);
-    draw_text(UI_FONT_BODY, 20, 0xFFE0E6F2u, 640, cy0 + 136, UI_ALIGN_CENTER,
-              pending ? "Asking the lobby server for a code" : "The others join with this address. Over the internet, set a Lobby Server for a room code.");
+    char note[200];
+    if (pending) snprintf(note, sizeof note, "Asking the lobby server for a code");
+    else if (v->lobby_error[0]) snprintf(note, sizeof note, "Sorry: %s. Players on your network can join with this address.", v->lobby_error);
+    else snprintf(note, sizeof note, "Players on your network join with this. Over the internet: forward the port, or use a lobby (Connection).");
+    draw_text(UI_FONT_BODY, 20, 0xFFE0E6F2u, 640, cy0 + 136, UI_ALIGN_CENTER, note);
   } else {
     draw_text(UI_FONT_BODY, 18, C_DIM, 640, cy0, UI_ALIGN_CENTER, "HOST");
     draw_label(46, C_WHITE, 1.0f, 640, cy0 + 64, UI_ALIGN_CENTER, v->address);

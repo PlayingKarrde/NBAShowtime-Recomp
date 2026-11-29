@@ -8,27 +8,36 @@ what has been measured.
 
 ## Playing online
 One player opens a room, the others join it. In the game: Esc → Online.
-- **Create Room** restarts into the waiting room. With a Lobby Server set, it shows a five-letter
-  room code (C, or Y on a gamepad, copies it); without one, this machine's address. The four
+- **Create Room** restarts into the waiting room, with a five-letter room code from the lobby
+  server built into the game (C, or Y on a gamepad, copies it). The four
   cabinet slots list who has joined, with their ping. Press Enter (A or Start) to start the game
   once everyone is in; Esc (B) closes the room and goes back offline.
-- **Join Room** with the code (or, without a lobby, the host's address) typed in above it. A guest
-  sees the same room and waits for the host to start; Esc (B) leaves.
+- **Join Room** with the code typed in above it. A guest sees the same room and waits for the
+  host to start; Esc (B) leaves.
 - Up to three other machines can join. One that leaves before the start frees its slot.
+- **Connection** (further down the page) picks how games connect:
+  - **Built-in Lobby** (the default): the lobby this build was made with, CMake
+    `NBA_DEFAULT_LOBBY` (currently `198.84.94.126`; empty for none). Nothing to set up.
+  - **Custom Lobby**: your own `nbalobby` at the Lobby Server address shown below it.
+  - **Direct (by Address)**: no lobby. Create Room shows this machine's address on its network,
+    and the others type it as the Host Address. Over the internet the Host Port must be
+    forwarded, or everyone uses a VPN such as Tailscale.
+- If the lobby doesn't answer within 8 s, the room says so and shows the host's address on its
+  network instead (players on the same network can still join); it keeps asking the lobby.
 
 Or from the command line:
 ```bash
-nbashowtime --host                          # host on UDP port 7650, wait for one other machine
-nbashowtime --join 203.0.113.7              # join it (default port 7650; or HOST:PORT)
-nbashowtime --lobby lobby.example.com --host        # host: get a room code from a lobby server
-nbashowtime --lobby lobby.example.com --join KQXRT  # join by room code
+nbashowtime --host --wait-start             # a room with a code from the built-in lobby
+nbashowtime --join KQXRT                    # join it by room code
+nbashowtime --lobby off --host              # no lobby: host on UDP port 7650 ...
+nbashowtime --lobby off --join 203.0.113.7  # ... and join by address (or HOST:PORT)
 ```
 | option | meaning |
 |---|---|
 | `--host [PORT]` | host a game (UDP, default 7650) |
 | `--join HOST[:PORT]` | join one |
 | `--join CODE` | join by room code (needs a lobby) |
-| `--lobby HOST[:PORT]` | lobby server for room codes (default port 7660; `off` for none). Default: Lobby Server on the Online page (`online_lobby` in settings.ini) |
+| `--lobby HOST[:PORT]` | lobby server for this run (default port 7660; `off` for none). Default: Connection on the Online page (`online_connection` = `lobby`, `custom` with `online_lobby`, or `direct` in settings.ini) |
 | `--wait-start` | host: the waiting room above (up to 3 machines, Enter starts); what Create Room uses |
 | `--guests N` | host without `--wait-start`: start as soon as this many machines joined (1-3, default 1) |
 | `--slot N` | cabinet player slot you want (1-4; default: the host gets 1, guests the first free one) |
@@ -37,11 +46,10 @@ nbashowtime --lobby lobby.example.com --join KQXRT  # join by room code
 | `--name NAME` | the name the others see |
 | `--bring NAME[:PIN]` | bring one of your saved player records (repeat per local player) |
 
-- **Connecting:** with a lobby server set, the host's banner shows "Room code: KQXRT" and the
-  others type that code in the join field (`--join KQXRT`). Nobody needs to forward a port (see
-  [The lobby](#the-lobby)). The host still accepts direct joins too. Without a lobby, the host's
-  UDP port must be reachable: on the same network, over a VPN such as Tailscale or ZeroTier, or
-  with the port forwarded on the host's router.
+- **Connecting:** through a lobby, nobody needs to forward a port (see [The lobby](#the-lobby)),
+  and the host still accepts direct joins too. Without one, the host's UDP port must be
+  reachable: on the same network, over a VPN such as Tailscale or ZeroTier, or with the port
+  forwarded on the host's router.
 - **Room codes or addresses:** a join field holding exactly five letters without I or O, in
   any case, is a room code; anything else is an address. A five-letter bare host name that looks
   like a code needs its port: `kvmbx:7650`.
@@ -118,6 +126,15 @@ BSD), built with the engine as `nbalobby` or by hand:
 cc -O2 -o nbalobby tools/lobby/nbalobby.c
 ./nbalobby --port 7660 --verbose      # UDP 7660 must be reachable on the lobby's machine
 ```
+The built-in lobby runs on a small VPS set up with `tools/lobby/server/setup.sh` (as root on a
+fresh Ubuntu 24.04: `bash setup.sh prepare USER`, check `ssh USER@server`, then
+`bash setup.sh lockdown`). It installs updates and automatic security updates, a firewall that
+lets in only SSH and UDP 7660, fail2ban, a swap file, a sudo user with root's SSH keys, and the
+lobby as a systemd service (`tools/lobby/server/nbalobby.service`) that runs as a throwaway user
+with no files, devices or privileges. Lockdown then allows SSH by key only, without root.
+`tools/lobby/fuzz_lobby.c` is a libFuzzer harness for the lobby's packet handling (see its
+header); 5 minutes and 531,000 packet sequences found nothing.
+
 How a game is set up through it (`src/host/netplay.c`, lobby section):
 1. **Register:** the host sends REGISTER from its game socket, with the game build hash and its
    own address on its network. The lobby makes a room, answers with a room code, a secret token
@@ -226,8 +243,7 @@ Not yet checked:
   float operation is exactly rounded, so different instruction sets give the same results.
 
 ## Not done yet
-- **A public lobby:** the engine has no default lobby address; someone has to run `nbalobby`
-  and players set its address. IPv6 is not supported (lobby or game).
+- **IPv6** is not supported (lobby or game).
 - **Spectators and joining a game in progress:** both need savestates.
 - **Savestates:** game processes run on host fibers (`runtime/src/proc.c`), so a savestate must
   include their native stacks. The plan: a fixed pool of fibers at fixed addresses, with

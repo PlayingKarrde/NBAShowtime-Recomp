@@ -82,6 +82,8 @@ typedef struct NetWaitView {
     int you, host;
   } player[4];
   int known;              /* guest: the host has sent the room (until then, nplayers is 0) */
+  int lobby_on;           /* a lobby server is in use */
+  char lobby_error[80];   /* host: why there is no room code ("" = none, or still asking) */
   int can_start;          /* host: netplay_request_start would start now (someone has joined) */
   int starting;
 } NetWaitView;

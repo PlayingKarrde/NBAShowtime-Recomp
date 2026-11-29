@@ -17,6 +17,7 @@ typedef struct {
   /* gameplay: cabinet DIP switches, read by the game when it boots */
   int free_play;      /* no coins needed */
   int four_player;    /* 4-player cabinet (else 2) */
+  int skip_boot_screen; /* fast-forward through the game's version / sound test screen */
   /* video */
   int fullscreen;
   float aspect;       /* 0 = auto (match the window), else width / height */
@@ -36,13 +37,18 @@ typedef struct {
   int net_port;       /* host: UDP port */
   int net_guests;     /* host: other machines to wait for, 1-3 */
   char net_address[64]; /* join: "host[:port]" or a room code */
-  char net_lobby[64]; /* lobby server "host[:port]" for room codes ("" = none) */
+  int net_conn;       /* NET_CONN_*: how online games connect */
+  char net_lobby[64]; /* NET_CONN_CUSTOM: lobby server "host[:port]" */
   int net_slot;       /* player slot wanted 1-4, 0 = any */
   int net_delay;      /* input delay in vblanks, 0 = auto */
   char net_bring[8];  /* initials of a player record to bring ("" = none) */
   char net_pin[8];    /* its PIN: never saved */
   int net_show_info;  /* corner label with the connection summary */
 } Settings;
+
+/* How online games connect: through the lobby built into this build (NBA_DEFAULT_LOBBY), through
+   another lobby (net_lobby), or directly by address with no lobby. */
+enum { NET_CONN_LOBBY, NET_CONN_CUSTOM, NET_CONN_DIRECT, NET_CONN_COUNT };
 
 /* Settings that can also come from the command line: those values are used for this run only and
    the file keeps its own unless they are changed in the menu. */
@@ -58,7 +64,10 @@ void settings_override(unsigned which);    /* the command line set these fields 
 void settings_touched(unsigned which);     /* the menu changed these fields: save them */
 void settings_save(void);
 const char* settings_path(void);
-const char* settings_dir(void); /* the folder settings.ini is in, with a trailing separator */
+const char* settings_dir(void);
+/* the lobby server online games use with the current settings, or NULL for none (direct) */
+const char* settings_lobby(void);
+const char* settings_default_lobby(void); /* the built-in one ("" if this build has none) */ /* the folder settings.ini is in, with a trailing separator */
 
 /* The DIP switch word for the I/O board (see docs/hardware.md). */
 uint16_t settings_dip_switches(const Settings* s);
