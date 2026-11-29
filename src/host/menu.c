@@ -27,6 +27,11 @@ enum { ROOT_RESUME, ROOT_GAMEPLAY, ROOT_VIDEO, ROOT_AUDIO, ROOT_CONTROLS, ROOT_O
 #define ROOT_LAST_PAGE ROOT_ONLINE
 static const char* const k_root_names[ROOT_COUNT] = {"RESUME", "GAMEPLAY", "GRAPHICS", "AUDIO", "CONTROLS", "ONLINE", "QUIT GAME"};
 static const char* const k_page_names[PAGE_COUNT] = {"GAMEPLAY", "GRAPHICS", "AUDIO", "CONTROLS", "ONLINE"};
+/* A strip of page tabs across the top of the panel. Off while it only repeats the left-hand list;
+   Q / E and LB / RB still step through the pages either way. */
+#ifndef MENU_PAGE_TABS
+#define MENU_PAGE_TABS 0
+#endif
 
 enum { R_FREE_PLAY, R_CABINET, R_RESTART, R_DISPLAY, R_ASPECT, R_RES, R_VSYNC, R_FILTER, R_VOLUME, R_MUTE_BG, R_DEVICE, R_BIND, R_DEADZONE, R_RESET,
        R_NET_NAME, R_NET_PORT, R_NET_GUESTS, R_NET_HOST, R_NET_ADDRESS, R_NET_JOIN, R_NET_SLOT, R_NET_DELAY, R_NET_BRING, R_NET_PIN,
@@ -1317,8 +1322,9 @@ static void draw_panel(float slide) {
   /* panel body */
   UiBox body = {ui_alpha(0xEC13204Au, a), ui_alpha(0xF0060B1Fu, a), ui_alpha(0xFFFFFFFFu, a), S(16), S(2.0f), 0, 0, 1};
   ui_box(X(px), Y(py), S(pw), S(ph), &body);
-  /* tabs */
   const float tab_y = py + 36;
+#if MENU_PAGE_TABS
+  /* tabs */
   /* the tabs share the space between the Q / E keycaps */
   float tab_px = 27, tabs_w = 0;
   for (int i = 0; i < PAGE_COUNT; ++i) tabs_w += ui_text_width(UI_FONT_DISPLAY, S(tab_px), k_page_names[i]) / M.k;
@@ -1348,6 +1354,13 @@ static void draw_panel(float slide) {
       keycap(px + pw - 28, tab_y, 28, "E", a, 1, NULL);
     }
   }
+#else
+  { /* the left list already names the pages, so the header just titles the open one */
+    UiText t = text_style(UI_FONT_DISPLAY, 27, ui_alpha(C_WHITE, a));
+    t.style = UI_TEXT_GOLD; t.outline = S(1.5f); t.outline_col = ui_alpha(0xFF2A1400u, a);
+    ui_text(&t, X(px + 44), Y(tab_y), UI_ALIGN_LEFT, k_page_names[M.page]);
+  }
+#endif
   ui_fill_h(X(px + 20), Y(py + 66), S(pw * 0.5f - 20), S(1.5f), ui_alpha(0x00FFFFFFu, a), ui_alpha(0x50FFFFFFu, a));
   ui_fill_h(X(px + pw * 0.5f), Y(py + 66), S(pw * 0.5f - 20), S(1.5f), ui_alpha(0x50FFFFFFu, a), ui_alpha(0x00FFFFFFu, a));
 
