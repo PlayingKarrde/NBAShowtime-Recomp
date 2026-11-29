@@ -104,3 +104,27 @@ void net_addr_str(const NetAddr* a, char* out, int cap) {
   const uint8_t* b = (const uint8_t*)&a->ip;
   snprintf(out, (size_t)cap, "%u.%u.%u.%u:%u", b[0], b[1], b[2], b[3], a->port);
 }
+
+int net_local_ip(const NetAddr* toward, uint32_t* ip) {
+  /* connecting a UDP socket sends nothing: it only picks the route and so the source address */
+  const int s = (int)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (s < 0) return -1;
+  struct sockaddr_in a;
+  memset(&a, 0, sizeof a);
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = toward->ip;
+  a.sin_port = htons(toward->port ? toward->port : 9);
+  socklen_t al = sizeof a;
+  int ok = connect(s, (struct sockaddr*)&a, sizeof a) == 0 && getsockname(s, (struct sockaddr*)&a, &al) == 0;
+  net_close(s);
+  if (!ok) return -1;
+  *ip = a.sin_addr.s_addr;
+  return 0;
+}
+
+int net_local_port(int sock) {
+  struct sockaddr_in a;
+  socklen_t al = sizeof a;
+  if (getsockname(sock, (struct sockaddr*)&a, &al) != 0) return -1;
+  return ntohs(a.sin_port);
+}

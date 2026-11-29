@@ -13,11 +13,15 @@
 
 #define NETPLAY_DEFAULT_PORT 7650
 #define NETPLAY_PROTOCOL 1
+#define NETPLAY_LOBBY_PORT 7660
+#define NETPLAY_CODE_LEN 5
 
 typedef struct {
   int hosting;            /* 1 = host, 0 = join */
   uint16_t port;          /* host: UDP port to listen on */
-  const char* join;       /* join: "host[:port]" */
+  const char* join;       /* join: "host[:port]", or a room code (see netplay_room_code) */
+  const char* lobby;      /* lobby server "host[:port]" (NULL or "" = none): room codes, hole
+                             punching and the relay (tools/lobby/nbalobby.c) */
   int guests;             /* host: machines to wait for (1-3) */
   int slot;               /* first cabinet slot wanted (1-4), 0 = any */
   int local_players;      /* controllers on this machine that play (1-4) */
@@ -61,5 +65,8 @@ void netplay_frame(uint64_t vblank, InputFrame* io);
 void netplay_idle(int paused);  /* call while the game is paused here (the menu) */
 void netplay_stop(void);        /* tell the others and close */
 const char* netplay_summary(void); /* "Online: P1 · 34 ms · delay 2" */
+/* `s` is a room code (5 letters, no I or O; any case) rather than an address: writes it in
+   capitals to out (6 bytes) and returns 1 */
+int netplay_room_code(const char* s, char* out);
 
 #endif

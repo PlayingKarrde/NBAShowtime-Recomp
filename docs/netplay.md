@@ -11,11 +11,15 @@ One player hosts, the others join. From the in-game menu (Esc → Online), or fr
 ```bash
 nbashowtime --host                          # host on UDP port 7650, wait for one other machine
 nbashowtime --join 203.0.113.7              # join it (default port 7650; or HOST:PORT)
+nbashowtime --lobby lobby.example.com --host        # host: get a room code from a lobby server
+nbashowtime --lobby lobby.example.com --join KQXRT  # join by room code
 ```
 | option | meaning |
 |---|---|
 | `--host [PORT]` | host a game (UDP, default 7650) |
 | `--join HOST[:PORT]` | join one |
+| `--join CODE` | join by room code (needs a lobby) |
+| `--lobby HOST[:PORT]` | lobby server for room codes (default port 7660; `off` for none). Default: Lobby Server on the Online page (`online_lobby` in settings.ini) |
 | `--guests N` | host: how many machines to wait for (1-3, default 1) |
 | `--slot N` | cabinet player slot you want (1-4; default: the host gets 1, guests the first free one) |
 | `--players N` | controllers on this machine that play (couch players; default 1) |
@@ -23,9 +27,14 @@ nbashowtime --join 203.0.113.7              # join it (default port 7650; or HOS
 | `--name NAME` | the name the others see |
 | `--bring NAME[:PIN]` | bring one of your saved player records (repeat per local player) |
 
-- **Connecting:** the host's UDP port must be reachable: on the same network, over a VPN such as
-  Tailscale or ZeroTier, or with the port forwarded on the host's router. There is no lobby or
-  NAT punch-through server yet.
+- **Connecting:** with a lobby server set, the host's banner shows "Room code: KQXRT" and the
+  others type that code in the join field (`--join KQXRT`). Nobody needs to forward a port (see
+  [The lobby](#the-lobby)). The host still accepts direct joins too. Without a lobby, the host's
+  UDP port must be reachable: on the same network, over a VPN such as Tailscale or ZeroTier, or
+  with the port forwarded on the host's router.
+- **Room codes or addresses:** a join field holding exactly five letters without I or O, in
+  any case, is a room code; anything else is an address. A five-letter bare host name that looks
+  like a code needs its port: `kvmbx:7650`.
 - **Your settings:** each player keeps their own window, aspect ratio, render scale, volume and
   controls. The host's operator adjustments (game time, difficulty and so on) and DIP switches
   (free play, 2 or 4 players) apply to everyone.
@@ -77,7 +86,7 @@ the records in a save.
   and the host sends its own to the guests. A mismatch prints "DESYNC" and shows in the window
   title. Nothing recovers from it.
 - **Testing:** `NBA_NET_LAG=ms` delays every packet sent and `NBA_NET_DROP=percent` drops that
-  share.
+  share. `NBA_NET_NO_PUNCH=1` makes a guest ignore punch answers, so it uses the lobby's relay.
 
 ### The culling aspect ratio
 The widescreen patches (`runtime/src/widescreen.c`) widen the game's own visibility tests. That
@@ -89,6 +98,50 @@ keeps two aspect ratios:
   of all players' views. Recordings store it.
 
 A narrower view just draws a little geometry outside the screen, which the GPU drops.
+
+## The lobby
+`tools/lobby/nbalobby.c` is a small UDP server: one C file with no dependencies (Linux, macOS,
+BSD), built with the engine as `nbalobby` or by hand:
+```bash
+cc -O2 -o nbalobby tools/lobby/nbalobby.c
+./nbalobby --port 7660 --verbose      # UDP 7660 must be reachable on the lobby's machine
+```
+How a game is set up through it (`src/host/netplay.c`, lobby section):
+1. **Register:** the host sends REGISTER from its game socket, with the game build hash and its
+   own address on its network. The lobby makes a room, answers with a room code, a secret token
+   and a room id, and remembers the host's address as it sees it: its router's public address.
+   The host repeats REGISTER every 5 s for the whole game, which keeps the room and its router's
+   mapping alive, and sends CLOSE when it quits. A room the lobby hasn't heard from for 30 s goes.
+2. **Look up:** a guest sends LOOKUP with the code from its own game socket. The lobby answers
+   with the host's public and local addresses, and tells the host the guest's two addresses.
+   Wrong codes, a different game build, a full or started game get an error at once, and failed
+   lookups and new rooms are rate-limited per IP address (against guessing codes and filling
+   the lobby). REGISTER and LOOKUP are padded to 72 bytes, more than any answer, so a forged
+   source address can't use the lobby to multiply traffic.
+3. **Punch:** both machines send PUNCH packets to the other's addresses, every 100 ms. Each
+   outgoing packet opens a mapping in its own router for the other's address, so once both have
+   sent, the packets get through, and each side answers a PUNCH with PUNCH_ACK. The first answer
+   gives the guest the host's address, and the usual HELLO follows. The local address covers two
+   machines behind the same router, which often can't reach each other's public address.
+4. **Relay:** if no punch is answered within 3 s (one side behind a symmetric NAT, or a strict
+   firewall), the guest wraps every game packet in a RELAY packet to the lobby, which forwards it
+   to the host with the guest's address. A host that receives relayed packets from a machine
+   answers it the same way. The lockstep protocol sees the same packets from the same addresses.
+   The relay only forwards between machines in the same room, up to 300 KB/s per room. Measured
+   relay traffic is about 40 bytes per packet on average (a merged frame packet is under 400),
+   roughly 5 KB/s each way per guest at 57 Hz.
+
+Privacy: player names never reach the lobby (they travel only in HELLO and SESSION, machine to
+machine, or inside relayed packets it doesn't read). The lobby holds a room's code, the machines'
+addresses and the build hash only while the room lives, and logs room codes and counts, never
+addresses.
+
+Tested on one machine with the lobby running locally: host and guest connect by code with the
+punch answered (`reached the host directly`), and with `NBA_NET_NO_PUNCH=1` on the guest,
+which makes it ignore punch answers, through the relay, also with `NBA_NET_LAG=30
+NBA_NET_DROP=5`. Hash logs of host and guest were identical over 3,000 vblanks in each case.
+Real routers have not been tested yet: two homes behind ordinary NATs should punch, and a mobile
+or carrier-grade NAT should fall back to the relay.
 
 ## Recording, replaying and hashing
 ```
@@ -127,6 +180,8 @@ Two local machines (start the host first; `NBA_PRESS` scripts each machine's own
 ./build-clang/nbashowtime --hidden --no-sound --unthrottled --frames 6000 --join 127.0.0.1:7651 --hash-log g.hash
 cmp h.hash g.hash
 ```
+The same through a local lobby: start `./build-clang/nbalobby &`, add `--lobby 127.0.0.1` to
+both, and join with the code the host prints (`netplay: room code ...`) instead of the address.
 
 ## What was measured (Linux, x86-64)
 - **Replays match live runs.** The same scripted inputs, recorded twice and replayed once, gave
@@ -159,7 +214,8 @@ Not yet checked:
   float operation is exactly rounded, so different instruction sets give the same results.
 
 ## Not done yet
-- **A lobby server:** room codes, NAT punch-through and a relay, so nobody has to forward a port.
+- **A public lobby:** the engine has no default lobby address; someone has to run `nbalobby`
+  and players set its address. IPv6 is not supported (lobby or game).
 - **Spectators and joining a game in progress:** both need savestates.
 - **Savestates:** game processes run on host fibers (`runtime/src/proc.c`), so a savestate must
   include their native stacks. The plan: a fixed pool of fibers at fixed addresses, with

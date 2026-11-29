@@ -124,6 +124,7 @@ static void parse_line(Settings* s, char* key, char* val) {
   else if (!strcmp(key, "online_port")) { const int p = atoi(val); if (p > 0 && p < 65536) s->net_port = p; }
   else if (!strcmp(key, "online_guests")) s->net_guests = SDL_clamp(atoi(val), 1, 3);
   else if (!strcmp(key, "online_address")) snprintf(s->net_address, sizeof s->net_address, "%s", val);
+  else if (!strcmp(key, "online_lobby")) snprintf(s->net_lobby, sizeof s->net_lobby, "%s", val);
   else if (!strcmp(key, "online_slot")) s->net_slot = !SDL_strcasecmp(val, "any") ? 0 : SDL_clamp(atoi(val), 0, 4);
   else if (!strcmp(key, "online_delay")) s->net_delay = !SDL_strcasecmp(val, "auto") ? 0 : SDL_clamp(atoi(val), 0, 10);
   else if (!strcmp(key, "online_bring")) snprintf(s->net_bring, sizeof s->net_bring, "%s", val);
@@ -249,8 +250,8 @@ void settings_save(void) {
     fputc('\n', f);
   }
   /* the record's PIN is never written */
-  fprintf(f, "\n[online]\nonline_name = %s\nonline_port = %d\nonline_guests = %d\nonline_address = %s\n", s.net_name,
-          s.net_port, s.net_guests, s.net_address);
+  fprintf(f, "\n[online]\nonline_name = %s\nonline_port = %d\nonline_guests = %d\nonline_address = %s\nonline_lobby = %s\n",
+          s.net_name, s.net_port, s.net_guests, s.net_address, s.net_lobby);
   if (s.net_slot) fprintf(f, "online_slot = %d\n", s.net_slot);
   else fprintf(f, "online_slot = any\n");
   if (s.net_delay) fprintf(f, "online_delay = %d\n", s.net_delay);

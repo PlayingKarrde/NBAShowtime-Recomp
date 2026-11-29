@@ -35,7 +35,8 @@ typedef struct {
   char net_name[16];
   int net_port;       /* host: UDP port */
   int net_guests;     /* host: other machines to wait for, 1-3 */
-  char net_address[64]; /* join: "host[:port]" */
+  char net_address[64]; /* join: "host[:port]" or a room code */
+  char net_lobby[64]; /* lobby server "host[:port]" for room codes ("" = none) */
   int net_slot;       /* player slot wanted 1-4, 0 = any */
   int net_delay;      /* input delay in vblanks, 0 = auto */
   char net_bring[8];  /* initials of a player record to bring ("" = none) */

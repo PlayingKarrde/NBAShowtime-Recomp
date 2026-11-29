@@ -18,6 +18,11 @@ endif()
 
 add_subdirectory(tools/recomp)
 
+# The online lobby server (room codes, hole punching, relay): standalone, POSIX only.
+if(NOT WIN32)
+  add_executable(nbalobby tools/lobby/nbalobby.c)
+endif()
+
 # libchdr (third_party/libchdr, a git submodule) as one unity build: the game reads its CHD with
 # it, and the launcher also uses its bundled miniz for zip archives.
 set(CHDR_DIR ${CMAKE_SOURCE_DIR}/third_party/libchdr)

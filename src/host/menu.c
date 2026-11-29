@@ -29,7 +29,7 @@ static const char* const k_page_names[PAGE_COUNT] = {"GAMEPLAY", "GRAPHICS", "AU
 
 enum { R_FREE_PLAY, R_CABINET, R_RESTART, R_DISPLAY, R_ASPECT, R_RES, R_VSYNC, R_FILTER, R_VOLUME, R_MUTE_BG, R_DEVICE, R_BIND, R_DEADZONE, R_RESET,
        R_NET_NAME, R_NET_PORT, R_NET_GUESTS, R_NET_HOST, R_NET_ADDRESS, R_NET_JOIN, R_NET_SLOT, R_NET_DELAY, R_NET_BRING, R_NET_PIN,
-       R_NET_INFO, R_NET_STATUS, R_NET_LEAVE };
+       R_NET_INFO, R_NET_STATUS, R_NET_LEAVE, R_NET_LOBBY };
 enum { K_CHOICE, K_TOGGLE, K_SLIDER, K_BIND, K_ACTION, K_TEXT, K_INFO };
 typedef struct {
   int id, arg, kind;
@@ -151,6 +151,7 @@ static int build_rows(int page, Row* r) {
         r[n++] = (Row){R_NET_LEAVE, 0, K_ACTION};
       } else {
         r[n++] = (Row){R_NET_NAME, 0, K_TEXT};
+        r[n++] = (Row){R_NET_LOBBY, 0, K_TEXT};
         r[n++] = (Row){R_NET_PORT, 0, K_TEXT};
         r[n++] = (Row){R_NET_GUESTS, 0, K_CHOICE};
         r[n++] = (Row){R_NET_HOST, 0, K_ACTION};
@@ -187,7 +188,8 @@ static const char* row_label(const Row* r) {
     case R_NET_PORT: return "Host Port";
     case R_NET_GUESTS: return "Wait For";
     case R_NET_HOST: return "Host Game";
-    case R_NET_ADDRESS: return "Host Address";
+    case R_NET_ADDRESS: return "Room Code or Address";
+    case R_NET_LOBBY: return "Lobby Server";
     case R_NET_JOIN: return "Join Game";
     case R_NET_SLOT: return "Your Player Slot";
     case R_NET_DELAY: return "Input Delay";
@@ -232,12 +234,14 @@ static const char* row_help(const Row* r) {
     case R_NET_NAME:
     case R_NET_PORT:
     case R_NET_ADDRESS:
+    case R_NET_LOBBY:
     case R_NET_BRING:
     case R_NET_PIN: {
       static char buf[320];
       const char* what = r->id == R_NET_NAME ? "Shown to the other players."
-                       : r->id == R_NET_PORT ? "The UDP port to host on (7650 by default); over the internet, forward it to this machine on your router."
-                       : r->id == R_NET_ADDRESS ? "The host's address, with its port if not 7650: 192.168.1.20 or example.com:7651."
+                       : r->id == R_NET_PORT ? "The UDP port to host on (7650 by default). With a lobby server you get a room code instead of forwarding it."
+                       : r->id == R_NET_ADDRESS ? "The host's room code (5 letters, needs a lobby server), or its address: 192.168.1.20 or example.com:7651."
+                       : r->id == R_NET_LOBBY ? "Optional: a lobby server (tools/lobby) for room codes, so nobody forwards a port: lobby.example.com or HOST:PORT."
                        : r->id == R_NET_BRING ? "Optional: the initials of one of your saved player records. Enter it in the game with PIN 0000; its new stats come back to your save."
                                               : "Only needed when several of your records have these initials. Never saved.";
       if (M.editing)
@@ -246,8 +250,8 @@ static const char* row_help(const Row* r) {
       return buf;
     }
     case R_NET_GUESTS: return "How many other machines must join before the game starts (up to 3; each can have several players).";
-    case R_NET_HOST: return "Restart as the host and wait for the others to join. Any game in progress will be lost.";
-    case R_NET_JOIN: return "Restart and join the host at the address above. Any game in progress will be lost.";
+    case R_NET_HOST: return "Restart as the host and wait for the others to join; with a lobby server, you get a room code to give them. Any game in progress will be lost.";
+    case R_NET_JOIN: return "Restart and join the host by the room code or address above. Any game in progress will be lost.";
     case R_NET_SLOT: return "The cabinet player slot you want. Any takes the first free one; the host settles clashes.";
     case R_NET_DELAY:
       return "Vblanks of input delay (about 17.5 ms each). Auto picks it from the ping; raise it if the game stutters. "
@@ -533,7 +537,8 @@ static TextField text_field(int id) {
   switch (id) {
     case R_NET_NAME: return (TextField){g_settings.net_name, 15, 0, 0, 1, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 -_."};
     case R_NET_PORT: return (TextField){NULL, 5, 1, 0, 0, k_digits};
-    case R_NET_ADDRESS: return (TextField){g_settings.net_address, 63, 0, 0, 0, "0123456789.:abcdefghijklmnopqrstuvwxyz-[]"};
+    case R_NET_ADDRESS: return (TextField){g_settings.net_address, 63, 0, 0, 0, "ABCDEFGHJKLMNPQRSTUVWXYZ0123456789.:abcdefghijklmnopqrstuvwxyz-[]"};
+    case R_NET_LOBBY: return (TextField){g_settings.net_lobby, 63, 0, 0, 0, "0123456789.:abcdefghijklmnopqrstuvwxyz-[]"};
     case R_NET_BRING: return (TextField){g_settings.net_bring, 6, 0, 1, 0, k_letters};
     case R_NET_PIN: return (TextField){g_settings.net_pin, 4, 1, 0, 0, k_digits};
   }
@@ -1260,7 +1265,7 @@ static void draw_textfield(const Row* r, int sel, float xl, float xr, float cy, 
   }
   if (v[0]) draw_text(UI_FONT_BODY, px, ui_alpha(C_WHITE, alpha), tx, cy, UI_ALIGN_LEFT, v);
   else if (!editing) {
-    const char* ph = r->id == R_NET_ADDRESS ? "e.g. 192.168.1.20:7650" : "None";
+    const char* ph = r->id == R_NET_ADDRESS ? "e.g. KQXRT or 192.168.1.20:7650" : "None";
     draw_text(UI_FONT_BODY, px, ui_alpha(C_DIM, alpha * 0.8f), tx, cy, UI_ALIGN_LEFT, ph);
   }
   if (editing) {
@@ -1537,8 +1542,15 @@ void menu_draw_overlay(int ww, int wh, const char* banner, const char* hint, con
   if (have_banner) {
     const int waiting = hint != NULL; /* waiting for the others: the game is held, centre stage */
     if (waiting) ui_fill(0, 0, (float)ww, (float)wh, 0x90000008u);
-    const float tpx = 30, tw = ui_text_width(UI_FONT_DISPLAY, S(tpx), banner) / M.k;
-    const float w = fmaxf(tw + 96, 540), h = waiting ? (hint[0] ? 196 : 146) : 112;
+    /* "Room code: X\nWaiting for ...": a big first line and a smaller second one */
+    char line1[160];
+    const char* nl = strchr(banner, '\n');
+    snprintf(line1, sizeof line1, "%.*s", nl ? (int)(nl - banner) : (int)strlen(banner), banner);
+    const char* line2 = nl ? nl + 1 : NULL;
+    const float tpx = 30, tw = ui_text_width(UI_FONT_DISPLAY, S(tpx), line1) / M.k;
+    const float tw2 = line2 ? ui_text_width(UI_FONT_BODY, S(22), line2) / M.k : 0;
+    const float extra = line2 ? 38 : 0;
+    const float w = fmaxf(fmaxf(tw, tw2) + 96, 540), h = (waiting ? (hint[0] ? 196 : 146) : 112) + extra;
     const float x = 640 - w * 0.5f, y = waiting ? 360 - h * 0.5f : 70;
     UiBox body = {0xF41A2A5Cu, 0xF8070C22u, 0xFFFFFFFFu, S(18), S(2.5f), 0, 0, 1};
     ui_box(X(x), Y(y), S(w), S(h), &body);
@@ -1555,14 +1567,15 @@ void menu_draw_overlay(int ww, int wh, const char* banner, const char* hint, con
     ui_box(X(640 - sw - 16), Y(sy), S(sw), S(4), &blue);
     ui_box(X(640 - 8), Y(sy), S(16), S(4), &white);
     ui_box(X(640 + 16), Y(sy), S(sw), S(4), &red);
-    draw_label(tpx, C_WHITE, 1.0f, 640, y + 80, UI_ALIGN_CENTER, banner);
+    draw_label(tpx, C_WHITE, 1.0f, 640, y + 80, UI_ALIGN_CENTER, line1);
+    if (line2) draw_text(UI_FONT_BODY, 22, 0xFFE0E6F2u, 640, y + 80 + extra, UI_ALIGN_CENTER, line2);
     if (waiting) {
       /* three pulsing dots: still alive */
       for (int i = 0; i < 3; ++i) {
         const float p = 0.5f + 0.5f * sinf((float)(now * 5.0 - i * 0.9));
         const float r = 4.5f + 1.5f * p;
         UiBox dot = {ui_alpha(C_GOLD, 0.35f + 0.65f * p), ui_alpha(0xFFE0A010u, 0.35f + 0.65f * p), 0, S(r), 0, 0, 0, 0};
-        ui_box(X(640 + (i - 1) * 22 - r), Y(y + 116 - r), S(2 * r), S(2 * r), &dot);
+        ui_box(X(640 + (i - 1) * 22 - r), Y(y + 116 + extra - r), S(2 * r), S(2 * r), &dot);
       }
       if (hint[0]) {
         float kw;

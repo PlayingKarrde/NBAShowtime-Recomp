@@ -70,8 +70,12 @@ One player hosts, the others join, from the menu (Esc → Online) or the command
 nbashowtime --host                     # UDP port 7650
 nbashowtime --join HOST[:PORT] --bring ALICE
 ```
-The host's port must be reachable: on the same network, over a VPN such as Tailscale, or
-forwarded on the host's router. Each player keeps their own display and controls, and the host's
+With a lobby server (`tools/lobby/nbalobby.c`, set as Lobby Server on the Online page or with
+`--lobby HOST[:PORT]`), the host gets a five-letter room code and the others join with
+`--join CODE`. The lobby connects the machines directly through their routers when it can, and
+relays the game's packets when it can't, so nobody forwards a port. Without a lobby, the host's
+port must be reachable: on the same network, over a VPN such as Tailscale, or forwarded on the
+host's router. Each player keeps their own display and controls, and the host's
 game adjustments apply to everyone. `--bring` adds one of your saved player records to the game.
 You enter it there with PIN 0000, and its new stats go back into your own save when you quit. See
 [docs/netplay.md](docs/netplay.md) for all options and how it works.

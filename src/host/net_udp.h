@@ -17,5 +17,9 @@ int net_send(int sock, const NetAddr* to, const void* data, int len);
 int net_recv(int sock, NetAddr* from, void* buf, int cap); /* bytes, 0 = nothing waiting, -1 = error */
 int net_addr_equal(const NetAddr* a, const NetAddr* b);
 void net_addr_str(const NetAddr* a, char* out, int cap);
+/* this machine's own address on the way to `toward` (its LAN address behind a router), and the
+   port a socket is bound to; 0 / -1 if unknown */
+int net_local_ip(const NetAddr* toward, uint32_t* ip);
+int net_local_port(int sock);
 
 #endif

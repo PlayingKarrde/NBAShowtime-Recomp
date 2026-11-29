@@ -10,7 +10,15 @@
 // Every 120 vblanks each machine hashes main RAM; guests send theirs to the host and the host
 // sends its own to the guests. A mismatch means the machines no longer agree (a desync).
 //
-// Testing: NBA_NET_DROP=percent drops sent packets, NBA_NET_LAG=ms delays them.
+// Lobby (optional, tools/lobby/nbalobby.c): the host registers and gets a room code; a guest looks
+// the code up and learns the host's addresses (as the lobby sees it, and on its own network),
+// and the host learns the guest's. Both then send PUNCH packets to each other, which opens their
+// routers' NAT mappings; the first answer gives the guest the host's address and the usual HELLO
+// follows. If no punch gets through, the guest talks to the host through the lobby's relay: the
+// same packets, wrapped (xmit). The lockstep protocol doesn't know the difference.
+//
+// Testing: NBA_NET_DROP=percent drops sent packets, NBA_NET_LAG=ms delays them,
+// NBA_NET_NO_PUNCH=1 makes a guest ignore punch answers (so it falls back to the relay).
 #include "netplay.h"
 
 #include <math.h>
@@ -102,6 +110,87 @@ static uint64_t r64(Rd* r) { const uint64_t a = r32(r); return a | (uint64_t)r32
 static float rf(Rd* r) { const uint32_t v = r32(r); float f; memcpy(&f, &v, 4); return f; }
 static void rstr(Rd* r, char* out, int n) { for (int i = 0; i < n; ++i) out[i] = (char)r8(r); out[n - 1] = 0; }
 
+/* ---- lobby: room codes, hole punching and the relay ---- */
+#define LOBBY_MAGIC 0x4C41424Eu /* "NBAL" */
+#define LOBBY_VERSION 1
+#define MAX_RELAYED 8
+#define MAX_PUNCH 8
+#define PUNCH_NS 3000000000ull /* guest: no answer to punches for this long -> use the relay */
+enum { L_REGISTER = 1, L_ROOM, L_LOOKUP, L_PEER, L_GUEST, L_ERROR, L_RELAY, L_RELAYED, L_CLOSE, L_PUNCH, L_PUNCH_ACK };
+
+static struct {
+  int on;                 /* a lobby is configured and its address known */
+  NetAddr addr;
+  NetAddr local;          /* our own address on our network, and our port */
+  char code[NETPLAY_CODE_LEN + 1]; /* host: our room code ("" until the lobby answers) */
+  uint32_t token, room;
+  uint64_t reg_ns;
+  int open_sent;          /* host: the "open" flag last registered */
+  char error[80];         /* the lobby's last error */
+  int failed;             /* guest: the lobby said no */
+  int warned;
+  /* guest */
+  int have_peer;
+  NetAddr cand[2];        /* the host as the lobby sees it, and on its own network */
+  int ncand;
+  int punched;
+  NetAddr punched_addr;
+  int no_punch;
+  /* host: guests to punch towards */
+  struct { NetAddr a[2]; int n; uint64_t until, last; } punch[MAX_PUNCH];
+  int npunch;
+  /* machines we reach through the relay */
+  NetAddr relayed[MAX_RELAYED];
+  int nrelayed;
+} L;
+
+static void waddr(Pkt* p, const NetAddr* a) {
+  const uint8_t* b = (const uint8_t*)&a->ip;
+  for (int i = 0; i < 4; ++i) w8(p, b[i]);
+  w16(p, a->port);
+}
+static NetAddr raddr(Rd* r) {
+  NetAddr a;
+  uint8_t* b = (uint8_t*)&a.ip;
+  for (int i = 0; i < 4; ++i) b[i] = (uint8_t)r8(r);
+  a.port = (uint16_t)r16(r);
+  return a;
+}
+static void lbegin(Pkt* p, int type) { p->n = 0; w32(p, LOBBY_MAGIC); w8(p, (uint32_t)type); }
+/* REGISTER and LOOKUP are padded to at least the size of any answer, so the lobby can't be used
+   to amplify traffic towards a forged source address */
+#define LOBBY_REQUEST_MIN 72
+static void lpad(Pkt* p) { while (p->n < LOBBY_REQUEST_MIN) w8(p, 0); }
+
+static int is_relayed(const NetAddr* a) {
+  for (int i = 0; i < L.nrelayed; ++i)
+    if (net_addr_equal(&L.relayed[i], a)) return 1;
+  return 0;
+}
+
+static void relay_add(const NetAddr* a) {
+  if (is_relayed(a) || L.nrelayed >= MAX_RELAYED) return;
+  L.relayed[L.nrelayed++] = *a;
+  char s[64];
+  net_addr_str(a, s, sizeof s);
+  fprintf(stderr, "netplay: talking to %s through the lobby's relay\n", s);
+}
+
+/* every game packet goes out here: straight to the machine, or wrapped for the lobby's relay */
+static void xmit(const NetAddr* to, const uint8_t* b, int n) {
+  if (L.on && is_relayed(to) && n <= 1400 - 15) {
+    Pkt k;
+    lbegin(&k, L_RELAY);
+    w32(&k, L.room);
+    waddr(&k, to);
+    memcpy(k.b + k.n, b, (size_t)n);
+    k.n += n;
+    net_send(N.sock, &L.addr, k.b, k.n);
+    return;
+  }
+  net_send(N.sock, to, b, n);
+}
+
 /* ---- sending, with optional simulated loss and lag ---- */
 typedef struct { uint64_t at; NetAddr to; int n; uint8_t b[1400]; } Delayed;
 static Delayed g_delayed[256];
@@ -118,14 +207,14 @@ static void send_raw(const NetAddr* to, const Pkt* p) {
     memcpy(d->b, p->b, (size_t)p->n);
     return;
   }
-  net_send(N.sock, to, p->b, p->n);
+  xmit(to, p->b, p->n);
 }
 
 static void flush_delayed(void) {
   const uint64_t now = SDL_GetTicksNS();
   int k = 0;
   for (int i = 0; i < g_ndelayed; ++i) {
-    if (g_delayed[i].at <= now) net_send(N.sock, &g_delayed[i].to, g_delayed[i].b, g_delayed[i].n);
+    if (g_delayed[i].at <= now) xmit(&g_delayed[i].to, g_delayed[i].b, g_delayed[i].n);
     else g_delayed[k++] = g_delayed[i];
   }
   g_ndelayed = k;
@@ -436,12 +525,209 @@ static void handle_packet(const NetAddr* from, const uint8_t* b, int n) {
   }
 }
 
+/* lobby packets, and punches from other machines */
+static void lobby_packet(const NetAddr* from, const uint8_t* b, int n) {
+  Rd r = {b, n, 0, 0};
+  r32(&r);
+  const int type = (int)r8(&r);
+  const int from_lobby = L.on && net_addr_equal(from, &L.addr);
+  if (type == L_PUNCH || type == L_PUNCH_ACK) {
+    if (from_lobby) return;
+    if (type == L_PUNCH) { /* answer straight back, never through the relay */
+      Pkt k;
+      lbegin(&k, L_PUNCH_ACK);
+      net_send(N.sock, from, k.b, k.n);
+    }
+    if (!N.hosting && L.have_peer && !L.punched && !L.no_punch) L.punched = 1, L.punched_addr = *from;
+    return;
+  }
+  if (!from_lobby) return;
+  switch (type) {
+    case L_ROOM: {
+      const uint32_t token = r32(&r), room = r32(&r);
+      char code[NETPLAY_CODE_LEN + 1] = {0};
+      for (int i = 0; i < NETPLAY_CODE_LEN; ++i) code[i] = (char)r8(&r);
+      if (r.bad || !N.hosting) return;
+      L.token = token, L.room = room;
+      if (strcmp(code, L.code)) {
+        snprintf(L.code, sizeof L.code, "%s", code);
+        fprintf(stderr, "netplay: room code %s: the others join with it\n", L.code);
+      }
+      return;
+    }
+    case L_PEER: {
+      const uint32_t room = r32(&r);
+      const NetAddr pub = raddr(&r), loc = raddr(&r);
+      if (r.bad || N.hosting || L.have_peer) return;
+      L.room = room;
+      L.cand[0] = pub;
+      L.ncand = 1;
+      if (loc.ip && loc.port && !net_addr_equal(&loc, &pub)) L.cand[L.ncand++] = loc;
+      L.have_peer = 1;
+      return;
+    }
+    case L_GUEST: { /* a guest looked our code up: punch towards it for a while */
+      const NetAddr pub = raddr(&r), loc = raddr(&r);
+      if (r.bad || !N.hosting) return;
+      int i = 0;
+      while (i < L.npunch && !net_addr_equal(&L.punch[i].a[0], &pub)) ++i;
+      if (i == L.npunch) {
+        if (L.npunch == MAX_PUNCH) i = 0; /* reuse the oldest */
+        else L.npunch++;
+      }
+      L.punch[i].a[0] = pub;
+      L.punch[i].n = 1;
+      if (loc.ip && loc.port && !net_addr_equal(&loc, &pub)) L.punch[i].a[L.punch[i].n++] = loc;
+      L.punch[i].until = SDL_GetTicksNS() + 5000000000ull;
+      L.punch[i].last = 0;
+      return;
+    }
+    case L_ERROR: {
+      r8(&r);
+      char text[64];
+      rstr(&r, text, 64);
+      if (r.bad) text[0] = 0;
+      snprintf(L.error, sizeof L.error, "%s", text[0] ? text : "it refused");
+      if (!N.hosting) L.failed = 1;
+      else if (!L.warned) { fprintf(stderr, "netplay: the lobby says: %s (direct joins still work)\n", L.error); L.warned = 1; }
+      return;
+    }
+    case L_RELAYED: { /* a game packet from a machine that talks to us through the relay */
+      const NetAddr src = raddr(&r);
+      if (r.bad) return;
+      relay_add(&src);
+      handle_packet(&src, b + r.i, n - r.i);
+      return;
+    }
+    default: return;
+  }
+}
+
 static void poll_net(void) {
   uint8_t buf[1500];
   NetAddr from;
   int n;
   flush_delayed();
-  while ((n = net_recv(N.sock, &from, buf, sizeof buf)) > 0) handle_packet(&from, buf, n);
+  while ((n = net_recv(N.sock, &from, buf, sizeof buf)) > 0) {
+    if (n >= 5 && (buf[0] | buf[1] << 8 | buf[2] << 16 | (uint32_t)buf[3] << 24) == LOBBY_MAGIC) lobby_packet(&from, buf, n);
+    else handle_packet(&from, buf, n);
+  }
+}
+
+/* host: keep the room registered (often until the lobby answers), and punch towards new guests */
+static void lobby_register(int open) {
+  Pkt k;
+  lbegin(&k, L_REGISTER);
+  w8(&k, LOBBY_VERSION);
+  w64(&k, N.cfg.build);
+  w32(&k, L.token);
+  w8(&k, (uint32_t)open);
+  waddr(&k, &L.local);
+  lpad(&k);
+  net_send(N.sock, &L.addr, k.b, k.n);
+  L.reg_ns = SDL_GetTicksNS();
+  L.open_sent = open;
+}
+
+static void lobby_tick(int open) {
+  if (!L.on || !N.hosting) return;
+  const uint64_t now = SDL_GetTicksNS();
+  if (open != L.open_sent || now - L.reg_ns > (L.code[0] ? 5000000000ull : 500000000ull)) lobby_register(open);
+  for (int i = 0; i < L.npunch; ++i) {
+    if (now > L.punch[i].until || now - L.punch[i].last < 100000000ull) continue;
+    Pkt k;
+    lbegin(&k, L_PUNCH);
+    for (int j = 0; j < L.punch[i].n; ++j) net_send(N.sock, &L.punch[i].a[j], k.b, k.n);
+    L.punch[i].last = now;
+  }
+}
+
+static int lobby_open(void) {
+  if (!N.cfg.lobby || !N.cfg.lobby[0]) return 0;
+  if (net_resolve(N.cfg.lobby, NETPLAY_LOBBY_PORT, &L.addr) != 0) {
+    fprintf(stderr, "netplay: cannot find the lobby server %s\n", N.cfg.lobby);
+    return -1;
+  }
+  uint32_t ip = 0;
+  if (net_local_ip(&L.addr, &ip) == 0) L.local.ip = ip;
+  const int port = net_local_port(N.sock);
+  L.local.port = port > 0 ? (uint16_t)port : 0;
+  L.no_punch = getenv("NBA_NET_NO_PUNCH") && atoi(getenv("NBA_NET_NO_PUNCH"));
+  L.on = 1;
+  return 0;
+}
+
+/* guest: find the host by its room code, then reach it directly or through the relay */
+static int lobby_join(Peer* h, const char* code) {
+  char where[64];
+  net_addr_str(&L.addr, where, sizeof where);
+  fprintf(stderr, "netplay: looking up room %s at the lobby %s\n", code, where);
+  const uint64_t t0 = SDL_GetTicksNS();
+  uint64_t last = 0, last_pump = 0, punch_t0 = 0;
+  for (;;) {
+    poll_net();
+    const uint64_t now = SDL_GetTicksNS();
+    if (L.failed) {
+      fprintf(stderr, "netplay: the lobby says: %s\n", L.error);
+      set_status("Lobby: %s", L.error);
+      return -1;
+    }
+    if (!L.have_peer) {
+      if (now - last > 500000000ull) {
+        Pkt k;
+        lbegin(&k, L_LOOKUP);
+        w8(&k, LOBBY_VERSION);
+        wstr(&k, code, NETPLAY_CODE_LEN);
+        w64(&k, N.cfg.build);
+        waddr(&k, &L.local);
+        lpad(&k);
+        net_send(N.sock, &L.addr, k.b, k.n);
+        last = now;
+      }
+      if (now - t0 > 10000000000ull) {
+        fprintf(stderr, "netplay: no answer from the lobby %s\n", where);
+        set_status("Lobby: no answer from %s", where);
+        return -1;
+      }
+      set_status("Looking up room %s", code);
+    } else {
+      if (!punch_t0) punch_t0 = now;
+      char a[64];
+      if (L.punched) {
+        h->addr = L.punched_addr;
+        net_addr_str(&h->addr, a, sizeof a);
+        fprintf(stderr, "netplay: reached the host directly at %s\n", a);
+        return 0;
+      }
+      if (now - punch_t0 > PUNCH_NS) {
+        h->addr = L.cand[0];
+        fprintf(stderr, "netplay: no direct route to the host\n");
+        relay_add(&h->addr);
+        return 0;
+      }
+      if (now - last > 100000000ull) {
+        Pkt k;
+        lbegin(&k, L_PUNCH);
+        for (int i = 0; i < L.ncand; ++i) net_send(N.sock, &L.cand[i], k.b, k.n);
+        last = now;
+      }
+      set_status("Connecting to room %s", code);
+    }
+    if (now - last_pump > 10000000ull) { if (N.pump) N.pump(); last_pump = now; }
+    SDL_Delay(1);
+  }
+}
+
+int netplay_room_code(const char* s, char* out) {
+  static const char alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ"; /* as tools/lobby/nbalobby.c */
+  if (!s || strlen(s) != NETPLAY_CODE_LEN) return 0;
+  for (int i = 0; i < NETPLAY_CODE_LEN; ++i) {
+    const char c = s[i] >= 'a' && s[i] <= 'z' ? (char)(s[i] - 32) : s[i];
+    if (!strchr(alphabet, c) || !c) return 0;
+    out[i] = c;
+  }
+  out[NETPLAY_CODE_LEN] = 0;
+  return 1;
 }
 
 /* host: merge every vblank for which all inputs are in */
@@ -477,6 +763,7 @@ static void service(int force_send) {
     }
     if (now - p->ping_ns > 500000000ull) send_ping(p);
   }
+  lobby_tick(0);
 }
 
 static int auto_delay(void) {
@@ -517,6 +804,7 @@ static void make_summary(void) {
 
 int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStatusFn status) {
   memset(&N, 0, sizeof N);
+  memset(&L, 0, sizeof L);
   N.cfg = *cfg;
   N.pump = pump;
   N.status = status;
@@ -531,6 +819,14 @@ int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStat
   N.sock = net_open(N.hosting ? cfg->port : 0);
   if (N.sock < 0) { fprintf(stderr, "netplay: cannot open UDP port %u (in use?)\n", N.hosting ? cfg->port : 0); return -1; }
   N.started = 1;
+  char code[NETPLAY_CODE_LEN + 1] = "";
+  const int by_code = !N.hosting && netplay_room_code(cfg->join, code);
+  if (by_code && !(cfg->lobby && cfg->lobby[0])) {
+    fprintf(stderr, "netplay: %s looks like a room code, but no lobby server is set (--lobby HOST[:PORT])\n", cfg->join);
+    set_status("Lobby: none set for room codes");
+    return -1;
+  }
+  if (lobby_open() != 0 && by_code) { set_status("Lobby: cannot find %s", cfg->lobby); return -1; }
 
   if (N.hosting) {
     /* our own slots */
@@ -548,6 +844,7 @@ int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStat
       poll_net();
       const uint64_t now = SDL_GetTicksNS();
       int joined = 0, measured = 1, acked = 1;
+      lobby_tick(!sent_session);
       for (int i = 0; i < N.npeers; ++i) {
         Peer* p = &N.peer[i];
         if (!p->alive) continue;
@@ -591,8 +888,13 @@ int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStat
           }
           sent_session = 1;
           session_t0 = now;
-        } else set_status("Hosting on port %u: waiting for %d more player%s", cfg->port, N.cfg.guests - joined,
-                          N.cfg.guests - joined == 1 ? "" : "s");
+        } else if (joined == N.cfg.guests)
+          set_status(L.code[0] ? "Room code: %s\nMeasuring the connection" : "Measuring the connection", L.code);
+        else if (L.code[0])
+          set_status("Room code: %s\nWaiting for %d more player%s", L.code, N.cfg.guests - joined, N.cfg.guests - joined == 1 ? "" : "s");
+        else
+          set_status("Hosting on port %u: waiting for %d more player%s", cfg->port, N.cfg.guests - joined,
+                     N.cfg.guests - joined == 1 ? "" : "s");
       }
       if (sent_session) {
         if (acked) break;
@@ -612,10 +914,15 @@ int netplay_start(const NetConfig* cfg, NetSession* out, NetPumpFn pump, NetStat
     memset(h, 0, sizeof *h);
     h->used = h->alive = 1;
     snprintf(h->name, sizeof h->name, "the host");
-    if (net_resolve(cfg->join, NETPLAY_DEFAULT_PORT, &h->addr) != 0) { fprintf(stderr, "netplay: cannot find %s\n", cfg->join); return -1; }
-    N.npeers = 1;
     char a[64];
-    net_addr_str(&h->addr, a, sizeof a);
+    if (by_code) {
+      if (lobby_join(h, code) != 0) return -1;
+      snprintf(a, sizeof a, "room %s", code);
+    } else {
+      if (net_resolve(cfg->join, NETPLAY_DEFAULT_PORT, &h->addr) != 0) { fprintf(stderr, "netplay: cannot find %s\n", cfg->join); return -1; }
+      net_addr_str(&h->addr, a, sizeof a);
+    }
+    N.npeers = 1;
     fprintf(stderr, "netplay: joining %s\n", a);
     const uint64_t t0 = SDL_GetTicksNS();
     uint64_t last_pump = 0, last_hello = 0;
@@ -740,6 +1047,7 @@ void netplay_idle(int paused) {
     }
     if (now - p->heard_ns > TIMEOUT_NS && !p->paused && !paused) drop_peer(p, "stopped answering");
   }
+  lobby_tick(0);
 }
 
 void netplay_stop(void) {
@@ -747,7 +1055,9 @@ void netplay_stop(void) {
   N.started = 0;
   for (int r = 0; r < 3; ++r)
     for (int i = 0; i < N.npeers; ++i)
-      if (N.peer[i].alive) { Pkt k; begin(&k, P_BYE); net_send(N.sock, &N.peer[i].addr, k.b, k.n); }
+      if (N.peer[i].alive) { Pkt k; begin(&k, P_BYE); xmit(&N.peer[i].addr, k.b, k.n); }
+  if (L.on && N.hosting && L.token) /* the room goes now, not when the lobby stops hearing from us */
+    for (int r = 0; r < 2; ++r) { Pkt k; lbegin(&k, L_CLOSE); w32(&k, L.token); net_send(N.sock, &L.addr, k.b, k.n); }
   net_close(N.sock);
   N.sock = -1;
   N.active = 0;

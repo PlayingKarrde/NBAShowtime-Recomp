@@ -35,7 +35,10 @@
 //   --hash-log FILE write machine state hashes per vblank (--hash-every N): two runs that
 //                  diverge show where (see docs/netplay.md)
 //   --clock T      fixed game clock starting at T (seconds since 1970, UTC); recordings set it
-//   --host [PORT]  host an online game (UDP, default port 7650); --join HOST[:PORT] joins one.
+//   --host [PORT]  host an online game (UDP, default port 7650); --join HOST[:PORT] joins one,
+//                  --join CODE joins by room code through the lobby server (--lobby HOST[:PORT],
+//                  default port 7660, or online_lobby in settings.ini; "off" for none). With a
+//                  lobby, the host also gets a room code, so nobody needs to forward a port.
 //                  --guests N (host: machines to wait for, 1-3), --slot N (cabinet player
 //                  slot wanted, 1-4), --players N (controllers on this machine that play),
 //                  --delay N (input delay in vblanks; default from the ping), --name NAME.
@@ -160,7 +163,12 @@ static void wanted_view(float* aspect, float* scale) {
 static void update_title(float aspect) {
   char cur[32], title[256];
   aspect_name(aspect, cur, sizeof cur);
-  if (H.net_status[0]) snprintf(title, sizeof title, "NBA Showtime  [%s]", H.net_status);
+  if (H.net_status[0]) {
+    char st[160];
+    snprintf(st, sizeof st, "%s", H.net_status);
+    for (char* c = st; (c = strchr(c, '\n')) != NULL;) *c = ' ';
+    snprintf(title, sizeof title, "NBA Showtime  [%s]", st);
+  }
   else if (netplay_active()) snprintf(title, sizeof title, "NBA Showtime  [%s]  Esc: menu", netplay_summary());
   else if (g_settings.aspect > 0) snprintf(title, sizeof title, "NBA Showtime  [%s]  Esc: menu", cur);
   else snprintf(title, sizeof title, "NBA Showtime  [Auto: %s]  Esc: menu", cur);
@@ -1072,7 +1080,11 @@ static void net_pump(void) {
 static void net_status(const char* text) {
   if (!strcmp(text, H.net_status)) return;
   snprintf(H.net_status, sizeof H.net_status, "%s", text);
-  if (text[0]) fprintf(stderr, "online: %s\n", text);
+  if (text[0]) {
+    const char* nl = strchr(text, '\n'); /* "Room code: X\nWaiting for ..." */
+    if (nl) fprintf(stderr, "online: %.*s: %s\n", (int)(nl - text), text, nl + 1);
+    else fprintf(stderr, "online: %s\n", text);
+  }
   if (H.window) update_title(H.aspect);
 }
 
@@ -1097,6 +1109,7 @@ int main(int argc, char** argv) {
   }
   const char* game_lib = NULL;
   int clock_fixed = 0;
+  const char* lobby_arg = NULL; /* --lobby: this run only (settings.ini has online_lobby) */
   int64_t clock_start = 0;
   const char* save_dir = NULL;
   int no_save = 0;
@@ -1140,6 +1153,7 @@ int main(int argc, char** argv) {
       if (next && next[0] >= '0' && next[0] <= '9') H.net.port = (uint16_t)atoi(next), ++i;
     }
     else if (ARG("--join")) H.online = 1, H.net.hosting = 0, H.net.join = next;
+    else if (ARG("--lobby")) lobby_arg = next;
     else if (ARG("--guests")) H.net.guests = atoi(next);
     else if (ARG("--slot")) H.net.slot = atoi(next);
     else if (ARG("--players")) H.net.local_players = atoi(next);
@@ -1166,6 +1180,8 @@ int main(int argc, char** argv) {
     if (!H.net.guests) H.net.guests = 1;
     if (!H.net.local_players) H.net.local_players = 1;
     if (!H.net.name[0]) snprintf(H.net.name, sizeof H.net.name, "%s", H.net.hosting ? "Host" : "Guest");
+    H.net.lobby = lobby_arg ? lobby_arg : g_settings.net_lobby;
+    if (!SDL_strcasecmp(H.net.lobby, "off") || !SDL_strcasecmp(H.net.lobby, "none")) H.net.lobby = NULL;
   }
   ReplayHeader rh = {0};
   if (H.replay_path) {
@@ -1312,7 +1328,8 @@ int main(int argc, char** argv) {
       if (hidden) quit(1);
       /* tell why, then carry on offline */
       char why[300];
-      const int known = !strncmp(H.net_status, "No answer", 9) || !strncmp(H.net_status, "The host refused", 16);
+      const int known = !strncmp(H.net_status, "No answer", 9) || !strncmp(H.net_status, "The host refused", 16) ||
+                        !strncmp(H.net_status, "Lobby", 5);
       snprintf(why, sizeof why, "Could not start the online game%s%s\n\nThe game starts offline instead.", known ? ": " : " (see the console for details).",
                known ? H.net_status : "");
       SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NBA Showtime", why, H.window);
