@@ -263,11 +263,13 @@ static void bring_back(void) {
   }
 }
 
+static void audio_summary(void);
 static void quit(int code) {
   bring_back();
   netplay_stop();
   replay_close();
   save_game_data();
+  audio_summary();
   if (H.audio) SDL_DestroyAudioStream(H.audio);
   if (H.gl) SDL_GL_DestroyContext(H.gl);
   if (H.window) SDL_DestroyWindow(H.window);
@@ -301,29 +303,160 @@ void recomp_break_hit(RecompContext* ctx, uint32_t addr) { (void)ctx; (void)addr
 void recomp_watch_hit(RecompContext* ctx, uint32_t addr, uint32_t value) { (void)ctx; (void)addr; (void)value; }
 #endif
 
-/* ---- per frame (called from the game's buffer swap) ---- */
-/* Keep at most ~80 ms of audio queued: anything beyond that would only add latency (e.g. audio
-   produced while the emulation briefly ran ahead), so it is dropped. */
-static double g_audio_sq; /* --perf: sum of squares and peak of the samples played */
-static uint64_t g_audio_n;
-static int g_audio_peak;
+/* ---- audio ----
+   The board's samples come at the emulated clock's pace, which follows the host's wall clock,
+   while the sound card plays on its own crystal: the two never quite agree, so a queue left to
+   itself either grows without end or runs dry, and a frame that runs long (a driver hitch, a slow
+   host) drains it. The queue is therefore kept near audio_buffer_ms by playing up to 0.5% faster
+   or slower (8 cents: not audible), with no samples dropped. Only when it does run dry (a stall
+   longer than the buffer) is it refilled with silence up to the target at once, and only a queue
+   far above the target (which pacing should never let happen) still drops incoming samples. */
+#define AUDIO_MAX_SKEW 0.005
+
+static struct {
+  int rate;         /* frames per second the stream was opened with */
+  int started;      /* the device is playing (it waits for the first target's worth) */
+  double level_ms;  /* smoothed queue level */
+  double ratio;     /* playback speed set on the stream */
+  SDL_AtomicInt starved, starved_bytes; /* from the audio thread: pulls the queue could not fill */
+  /* totals for the session; --perf reports the change since its last report */
+  uint64_t underruns, short_bytes, refills, refill_bytes, dropped_bytes, idle;
+  double last_virt; /* game time at the previous pump */
+  double qmin, qmax, qsum, rmin, rmax;
+  int qn;
+  /* --perf: sum of squares and peak of the samples played */
+  double sq;
+  uint64_t n;
+  int peak;
+} A = {.ratio = 1.0};
+
+static double audio_bytes_per_ms(void) { return A.rate * 4 / 1000.0; }
+
+/* Audio thread, every time the device pulls from the stream: additional_amount is what the
+   stream could not provide. Starvation before the device starts is impossible (it is paused). */
+static void SDLCALL audio_pulled(void* user, SDL_AudioStream* st, int additional_amount, int total_amount) {
+  (void)user, (void)st, (void)total_amount;
+  if (additional_amount > 0) {
+    SDL_AddAtomicInt(&A.starved, 1);
+    SDL_AddAtomicInt(&A.starved_bytes, additional_amount);
+  }
+}
+
+/* Start over (boot, after the menu): wait for a full buffer again. */
+static void audio_restart(void) {
+  if (!H.audio) return;
+  SDL_PauseAudioStreamDevice(H.audio);
+  SDL_ClearAudioStream(H.audio);
+  A.started = 0;
+  A.level_ms = 0;
+  A.ratio = 1.0;
+  SDL_SetAudioStreamFrequencyRatio(H.audio, 1.0f);
+  SDL_SetAtomicInt(&A.starved, 0);
+  SDL_SetAtomicInt(&A.starved_bytes, 0);
+}
 
 static void pump_audio(void) {
   int16_t buf[4096 * 2];
   int n;
-  const int max_queued = dcs2_audio_rate() * 4 * 80 / 1000;
+  uint64_t produced = 0;
+  const double per_ms = audio_bytes_per_ms();
+  const double target = g_settings.audio_buffer_ms;
+  const int max_queued = (int)(per_ms * (target * 3 + 100));
   while ((n = dcs2_audio_read(buf, 4096)) > 0) {
     if (H.perf)
       for (int i = 0; i < n * 2; ++i) {
         const int v = buf[i];
-        g_audio_sq += (double)v * v;
-        if (abs(v) > g_audio_peak) g_audio_peak = abs(v);
+        A.sq += (double)v * v;
+        if (abs(v) > A.peak) A.peak = abs(v);
       }
-    g_audio_n += (uint64_t)n * 2;
-    if (H.audio && SDL_GetAudioStreamQueued(H.audio) < max_queued) SDL_PutAudioStreamData(H.audio, buf, n * 4);
+    A.n += (uint64_t)n * 2;
+    produced += (uint64_t)n;
+    if (!H.audio) continue;
+    if (SDL_GetAudioStreamQueued(H.audio) < max_queued) SDL_PutAudioStreamData(H.audio, buf, n * 4);
+    else A.dropped_bytes += (uint64_t)n * 4;
   }
+  if (!H.audio) return;
+
+  int starved = SDL_SetAtomicInt(&A.starved, 0);
+  const int short_bytes = SDL_SetAtomicInt(&A.starved_bytes, 0);
+  /* The board itself goes quiet at times (while its program is loaded at boot): running dry
+     then is not the host's doing, so only starvation while it kept its rate counts. */
+  const double virt = g_vegas.cop0.cycles / 125e6;
+  const double expected = (virt - A.last_virt) * A.rate;
+  A.last_virt = virt;
+  const int board_idle = produced < expected / 2;
+  if (starved && board_idle) A.idle += starved;
+  else {
+    A.underruns += starved;
+    A.short_bytes += short_bytes;
+  }
+  int queued = SDL_GetAudioStreamQueued(H.audio);
+  if (!A.started) {
+    if (queued < per_ms * target) return;
+    A.started = 1;
+    A.level_ms = queued / per_ms;
+    SDL_ResumeAudioStreamDevice(H.audio);
+  }
+  else if (starved && queued < per_ms * target / 2) {
+    /* ran dry: there is a gap already, so make it one gap and get the full margin back now
+       instead of over the many seconds the speed adjustment would take */
+    static const int16_t silence[1024 * 2];
+    int pad = ((int)(per_ms * target) - queued) & ~3;
+    A.refills++;
+    A.refill_bytes += pad;
+    while (pad > 0) {
+      const int k = pad < (int)sizeof silence ? pad : (int)sizeof silence;
+      SDL_PutAudioStreamData(H.audio, silence, k);
+      pad -= k;
+    }
+    queued = SDL_GetAudioStreamQueued(H.audio);
+    A.level_ms = queued / per_ms;
+  }
+
+  /* the level jumps by a vblank's worth here and by a device period on the other side: follow
+     its average over about a third of a second */
+  const double q = queued / per_ms;
+  A.level_ms += 0.05 * (q - A.level_ms);
+  double r = 1.0 + AUDIO_MAX_SKEW * (A.level_ms - target) / target;
+  r = SDL_clamp(r, 1.0 - AUDIO_MAX_SKEW, 1.0 + AUDIO_MAX_SKEW);
+  if (fabs(r - A.ratio) > 1e-5) {
+    A.ratio = r;
+    SDL_SetAudioStreamFrequencyRatio(H.audio, (float)r);
+  }
+  if (!A.qn || q < A.qmin) A.qmin = q;
+  if (!A.qn || q > A.qmax) A.qmax = q;
+  if (!A.qn || A.ratio < A.rmin) A.rmin = A.ratio;
+  if (!A.qn || A.ratio > A.rmax) A.rmax = A.ratio;
+  A.qsum += q;
+  A.qn++;
 }
 
+/* --perf: the queue since the last report. */
+static void audio_perf_report(void) {
+  static uint64_t lu, ls, lr, lrb, ld;
+  const double per_ms = audio_bytes_per_ms();
+  fprintf(stderr, "[perf]   audio: rms %.0f, peak %d; queue %.0f/%.0f/%.0f ms min/avg/max (target %d), speed %.4f-%.4f\n",
+          A.n ? sqrt(A.sq / A.n) : 0.0, A.peak, A.qmin, A.qn ? A.qsum / A.qn : 0.0, A.qmax, g_settings.audio_buffer_ms,
+          A.rmin, A.rmax);
+  if (A.underruns != lu || A.refills != lr || A.dropped_bytes != ld)
+    fprintf(stderr, "[perf]   audio: %llu underruns (%.0f ms short), %llu refills (%.0f ms silence), %.0f ms dropped\n",
+            (unsigned long long)(A.underruns - lu), (A.short_bytes - ls) / per_ms, (unsigned long long)(A.refills - lr),
+            (A.refill_bytes - lrb) / per_ms, (A.dropped_bytes - ld) / per_ms);
+  lu = A.underruns, ls = A.short_bytes, lr = A.refills, lrb = A.refill_bytes, ld = A.dropped_bytes;
+  A.sq = 0, A.n = 0, A.peak = 0, A.qn = 0, A.qsum = 0;
+}
+
+/* At exit, whether or not --perf was given: enough to tell from a log what went wrong. */
+static void audio_summary(void) {
+  if (!H.audio || !A.started) return;
+  const double per_ms = audio_bytes_per_ms();
+  fprintf(stderr, "audio: %llu underruns (%.0f ms short), %llu while the board was quiet, %llu refills, %.0f ms dropped; "
+          "buffer %d ms, speed %.4f\n",
+          (unsigned long long)A.underruns, A.short_bytes / per_ms, (unsigned long long)A.idle, (unsigned long long)A.refills,
+          A.dropped_bytes / per_ms, g_settings.audio_buffer_ms, A.ratio);
+}
+
+/* ---- per frame (called from the game's buffer swap) ---- */
 static void handle_events(void) {
   SDL_Event e;
   while (SDL_PollEvent(&e)) {
@@ -483,6 +616,7 @@ static void restart_with(const char* const* extra) {
   netplay_stop();
   replay_close();
   save_game_data();
+  audio_summary();
   if (H.audio) SDL_DestroyAudioStream(H.audio);
   if (H.gl) SDL_GL_DestroyContext(H.gl);
   if (H.window) SDL_DestroyWindow(H.window);
@@ -546,10 +680,7 @@ static void run_menu(void) {
   const MenuHost host = {H.window, menu_present, menu_frame_texture, menu_apply, menu_quit, menu_restart, menu_idle, menu_online,
                          menu_online_summary};
   if (menu_run(&host) != 0) fprintf(stderr, "the menu is unavailable (see above)\n");
-  if (H.audio) {
-    SDL_ClearAudioStream(H.audio);
-    SDL_ResumeAudioStreamDevice(H.audio);
-  }
+  audio_restart(); /* resumes once a full buffer is queued again */
   /* game time continues from here: no catching up on the time spent paused */
   H.wall_base_ns = SDL_GetTicksNS();
   H.virt_base = g_vegas.cop0.cycles / 125e6;
@@ -674,7 +805,7 @@ static void on_frame(void* user, uint64_t frame) {
             (unsigned long long)(ds->samples - ld.samples), (unsigned long long)(ds->irq1 - ld.irq1),
             (ds->instructions - ld.instructions) / 1e6);
     ld = *ds;
-    fprintf(stderr, "[perf]   audio: rms %.0f, peak %d\n", g_audio_n ? sqrt(g_audio_sq / g_audio_n) : 0.0, g_audio_peak);
+    audio_perf_report();
     {
       static uint64_t lv[VT_COUNT];
       static const char* names[VT_COUNT] = {"insn", "count", "ide", "banshee", "ioasic", "mmio"};
@@ -682,9 +813,6 @@ static void on_frame(void* user, uint64_t frame) {
       for (int k = 0; k < VT_COUNT; ++k) { fprintf(stderr, " %s %.0f", names[k], (g_vtime[k] - lv[k]) / 125e3); lv[k] = g_vtime[k]; }
       fprintf(stderr, "\n");
     }
-    g_audio_sq = 0;
-    g_audio_n = 0;
-    g_audio_peak = 0;
     if (H.frame % 600 == 0) dcs2_debug_dump();
     last_ns = now;
     last_cyc = cyc;
@@ -1165,7 +1293,9 @@ int main(int argc, char** argv) {
     H.audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
     if (H.audio) {
       apply_gain();
-      SDL_ResumeAudioStreamDevice(H.audio);
+      A.rate = spec.freq;
+      SDL_SetAudioStreamGetCallback(H.audio, audio_pulled, NULL);
+      /* the device opens paused; pump_audio starts it once a full buffer is queued */
     }
     else fprintf(stderr, "no audio: %s\n", SDL_GetError());
   }

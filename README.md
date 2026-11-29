@@ -92,6 +92,9 @@ same folder: `nvram.bin` and `disk.bin` (`--save-dir DIR` puts them elsewhere, `
 nothing). Options given on the command line apply to that run only. `--record` saves the inputs of
 a session and `--replay` plays them back; see [docs/netplay.md](docs/netplay.md).
 
+If the sound crackles, raise `audio_buffer_ms` under `[audio]` in `settings.ini` (default 60, up to
+250): that much sound is kept queued ahead of the sound card, so a slow frame no longer runs it dry.
+
 ## Platform status
 | platform | status |
 |---|---|

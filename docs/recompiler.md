@@ -19,10 +19,15 @@ display a frame can wait almost a whole refresh. Vsync is never the clock: drive
 they do with swap intervals. On Wayland/NVIDIA an interval of 2 is ignored, and SDL reported
 119.88 Hz for a display whose swaps blocked every 6.94 ms. Two clocks also fight and hold frames
 for an extra refresh. `--volume` defaults to 300%, because the board's output is quiet (gameplay
-RMS around -40 dBFS before the gain). `--perf` prints once per 60 frames:
+RMS around -40 dBFS before the gain). The sound card's clock never quite matches the emulated one, so the host keeps about
+`audio_buffer_ms` (settings.ini, default 60) of sound queued by playing up to 0.5% faster or
+slower, and refills with silence only if a stall longer than that runs the queue dry. An
+underrun summary is printed at exit even without `--perf`. `--perf` prints once per 60 frames:
 - host time versus game time;
 - presentation gaps and late frames;
 - sound-board traffic and audio level;
+- the audio queue: its level against the `audio_buffer_ms` target, the playback speed used to hold
+  it there (within 0.5%), and any underruns, silence refills or dropped samples;
 - where game time went (instructions, Count reads, IDE, Banshee, I/O ASIC).
 
 Keys: Esc (or L3 + R3) opens the menu, F11 or Alt+Enter toggles fullscreen, F2 cycles the aspect ratio (Auto, 4:3, 16:10, 16:9, 21:9, 32:9; the

@@ -26,6 +26,7 @@ typedef struct {
   /* audio */
   int volume;         /* 0..100 */
   int mute_unfocused;
+  int audio_buffer_ms; /* audio kept queued ahead of the sound card (settings.ini only) */
   /* controls */
   int deadzone;       /* left stick dead zone, percent */
   SDL_Scancode keys[KB_PLAYERS][ACT_COUNT][KEY_SLOTS];

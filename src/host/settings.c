@@ -70,6 +70,7 @@ void settings_defaults(Settings* s) {
   s->sharp_scaling = 0;
   s->volume = 75;
   s->mute_unfocused = 0;
+  s->audio_buffer_ms = 60;
   s->deadzone = 20;
   settings_default_controls(s);
   snprintf(s->net_name, sizeof s->net_name, "Player");
@@ -117,6 +118,7 @@ static void parse_line(Settings* s, char* key, char* val) {
   else if (!strcmp(key, "sharp_scaling")) s->sharp_scaling = on_off(val);
   else if (!strcmp(key, "volume")) s->volume = SDL_clamp(atoi(val), 0, 100);
   else if (!strcmp(key, "mute_unfocused")) s->mute_unfocused = on_off(val);
+  else if (!strcmp(key, "audio_buffer_ms")) s->audio_buffer_ms = SDL_clamp(atoi(val), 20, 250);
   else if (!strcmp(key, "deadzone")) s->deadzone = SDL_clamp(atoi(val), 0, 90);
   else if (!strcmp(key, "online_name")) snprintf(s->net_name, sizeof s->net_name, "%s", val);
   else if (!strcmp(key, "online_port")) { const int p = atoi(val); if (p > 0 && p < 65536) s->net_port = p; }
@@ -219,7 +221,9 @@ void settings_save(void) {
   if (s.render_scale > 0) fprintf(f, "render_scale = %g\n", s.render_scale);
   else fprintf(f, "render_scale = auto\n");
   fprintf(f, "vsync = %s\nsharp_scaling = %s\n\n", s.vsync ? "on" : "off", s.sharp_scaling ? "on" : "off");
-  fprintf(f, "[audio]\nvolume = %d\nmute_unfocused = %s\n\n", s.volume, s.mute_unfocused ? "on" : "off");
+  fprintf(f, "[audio]\nvolume = %d\nmute_unfocused = %s\n", s.volume, s.mute_unfocused ? "on" : "off");
+  fprintf(f, "# audio kept ahead of the sound card, 20-250 ms: raise it if the sound crackles\naudio_buffer_ms = %d\n\n",
+          s.audio_buffer_ms);
   fprintf(f, "[controls]\ndeadzone = %d\n", s.deadzone);
   for (int p = 0; p < KB_PLAYERS; ++p)
     for (int a = 0; a < ACT_COUNT; ++a) {
