@@ -1,4 +1,4 @@
-# Builds the Windows and Linux releases and publishes them as one GitHub release.
+# Builds the Windows, Linux and macOS releases and publishes them as one GitHub release.
 # Push a tag like v0.2.0 to build and publish it. Run it by hand (Actions, Release, Run workflow)
 # to build without publishing, or give an existing tag to build that tag and attach the files to
 # its release (creating the release if there is none).
@@ -166,8 +166,79 @@ jobs:
           name: linux
           path: dist/${{ env.PACKAGE }}.tar.gz
 
+  macos:
+    # Apple Silicon. The programs are ad-hoc signed (not notarized), so players clear the
+    # quarantine flag once after unpacking (README, Playing on macOS).
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          submodules: recursive
+
+      - name: Install the toolchain
+        run: |
+          echo "PACKAGE=NBAShowtime-Recomp-$TAG-macOS-arm64" >> "$GITHUB_ENV"
+          brew install ninja || true
+          mkdir -p "$RUNNER_TEMP/tc" && cd "$RUNNER_TEMP/tc"
+          curl -fsSL "https://ziglang.org/download/$ZIG_VERSION/zig-aarch64-macos-$ZIG_VERSION.tar.xz" | tar -xJ
+          mv "zig-aarch64-macos-$ZIG_VERSION" zig
+          curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-$SDL3_VERSION/SDL3-$SDL3_VERSION.tar.gz" | tar -xz
+
+      - name: Build SDL3
+        run: |
+          cd "$RUNNER_TEMP/tc"
+          cmake -S "SDL3-$SDL3_VERSION" -B sdl-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/tc/sdl3" -DSDL_SHARED=ON -DSDL_STATIC=OFF \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+          cmake --build sdl-build
+          cmake --install sdl-build
+
+      - name: Configure
+        run: |
+          clang --version
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/tc/sdl3" \
+            -DNBA_ZIG_DIR="$RUNNER_TEMP/tc/zig" \
+            -DRECOMP_TRACE_CALLS=OFF
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Package
+        run: |
+          cmake --install build --prefix "dist/$PACKAGE" --strip
+          cd "dist/$PACKAGE"
+          for f in nbashowtime nbalauncher libSDL3.0.dylib recomplauncher.json \
+                   engine/include/recomp.h engine/include/recomp_version.h \
+                   engine/module/game_module.c toolchain/zig/zig; do
+            test -f "$f" || { echo "missing $f"; exit 1; }
+          done
+          test -x nbashowtime && test -x nbalauncher && test -x toolchain/zig/zig
+          if ls settings.ini nbagame.dylib data 2>/dev/null; then echo "build output in the release"; exit 1; fi
+          # Both programs must find the SDL3 next to them, and still be validly signed after strip.
+          for p in nbashowtime nbalauncher; do
+            otool -L "$p" | grep -q '@rpath/libSDL3.0.dylib' || { echo "$p uses another SDL3"; exit 1; }
+            otool -l "$p" | grep -q '@executable_path' || { echo "$p has no @executable_path rpath"; exit 1; }
+            codesign --verify "$p"
+          done
+          codesign --verify libSDL3.0.dylib
+          set +e; ./nbalauncher --rom=missing.zip --out "$RUNNER_TEMP/out"; code=$?; set -e
+          echo "nbalauncher exit $code"; test "$code" = 3
+          # ditto keeps the permissions and symlinks a plain zip would lose.
+          cd .. && ditto -c -k --keepParent "$PACKAGE" "$PACKAGE.zip"
+          ls -la
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: macos
+          path: dist/${{ env.PACKAGE }}.zip
+
   publish:
-    needs: [windows, linux]
+    needs: [windows, linux, macos]
     if: github.ref_type == 'tag' || inputs.tag != ''
     runs-on: ubuntu-latest
     steps:

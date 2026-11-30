@@ -97,7 +97,7 @@ gcc is slower hasn't been investigated yet.
    with `-shared`.
 6. **Install the engine.** The prebuilt `nbashowtime` and its SDL3 are copied next to the
    library, unless the build is in the release folder itself, where they already are. On Linux
-   the engine uses rpath `$ORIGIN`.
+   the engine uses rpath `$ORIGIN`, on macOS `@executable_path`.
 7. **Leave a marker.** `data/build.txt` says what was built from what, and
    `data/built-<abi>.<revision>.txt` (from `recomp_version.h`) marks the build as done for
    RecompLauncher (see below).
@@ -106,7 +106,7 @@ The finished folder:
 
 ```
 NBA Showtime/
-  nbashowtime(.exe)  nbagame.so / nbagame.dll  libSDL3.so.0 / SDL3.dll
+  nbashowtime(.exe)  nbagame.so / .dll / .dylib  libSDL3.so.0 / SDL3.dll / libSDL3.0.dylib
   data/  nbashowt.chd  vegassio.bin  entry_ram.bin  entry_regs.json  entry_nile.bin  entry_sio.bin
          build.txt  built-<abi>.<revision>.txt
 ```
@@ -185,13 +185,19 @@ platform the launcher runs on. Because the game is built into the release folder
 newer release over it updates the engine and keeps the build (`nbagame`, `data/`), settings and
 saves, none of which a release contains. Never ship a `settings.ini`.
 
-Zip it as `NBAShowtime-Recomp-<version>-Windows-x64.zip` (or `-Linux-x64.tar.gz`), with the files
+On macOS, `cmake --install` signs `nbashowtime`, `nbalauncher` and SDL3 again (ad hoc) after
+stripping, since Apple Silicon runs nothing whose signature is broken.
+
+Zip it as `NBAShowtime-Recomp-<version>-Windows-x64.zip` (or `-Linux-x64.tar.gz`,
+`-macOS-arm64.zip`), with the files
 at the top of the zip or in one folder, and attach it to a GitHub release.
 
 `.github/workflows/release.yml` does all of this: push a tag (`git tag v0.2.0`,
 `git push origin v0.2.0`) and it builds `NBAShowtime-Recomp-<tag>-Windows-x64.zip` (llvm-mingw,
 the MinGW SDL3) and `NBAShowtime-Recomp-<tag>-Linux-x64.tar.gz` (clang on Ubuntu 22.04, so glibc
-2.35 or newer, with SDL3 built from source), checks both folders, and publishes them as one
+2.35 or newer, with SDL3 built from source) and `NBAShowtime-Recomp-<tag>-macOS-arm64.zip`
+(Apple clang on macOS 15, for macOS 11 or newer, SDL3 built from source, ad-hoc signed and not
+notarized), checks the folders, and publishes them as one
 release with `packaging/release-notes.md` as its text. Run it by hand from the Actions tab to
 build without publishing, to add files to an existing tag's release, or to mark a new one as a
 pre-release (a RecompLauncher beta).

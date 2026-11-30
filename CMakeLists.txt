@@ -84,7 +84,10 @@ if(SDL3_FOUND AND NOT RECOMP_TRACE_CALLS)
     target_link_libraries(nbashowtime PRIVATE ws2_32 winmm) # netplay sockets, 1 ms timer
     # A GUI program: no console window behind the game (main.c attaches to a parent terminal).
     set_target_properties(nbashowtime PROPERTIES WIN32_EXECUTABLE ON)
-  elseif(NOT APPLE)
+  elseif(APPLE)
+    # Installed next to its own copy of SDL3 by the launcher.
+    set_target_properties(nbashowtime PROPERTIES INSTALL_RPATH "@executable_path")
+  else()
     # Installed next to its own copy of SDL3 by the launcher.
     set_target_properties(nbashowtime PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
   endif()

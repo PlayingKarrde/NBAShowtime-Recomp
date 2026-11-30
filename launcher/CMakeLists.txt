@@ -68,7 +68,11 @@ endif()
 #   engine/include/, module/     what the game library is compiled with
 #   toolchain/zig/               the compiler
 set(NBA_ZIG_DIR "${CMAKE_SOURCE_DIR}/toolchain/zig" CACHE PATH "Zig toolchain to bundle with the launcher")
-set_target_properties(nbalauncher PROPERTIES INSTALL_RPATH "$ORIGIN")
+if(APPLE)
+  set_target_properties(nbalauncher PROPERTIES INSTALL_RPATH "@executable_path")
+else()
+  set_target_properties(nbalauncher PROPERTIES INSTALL_RPATH "$ORIGIN")
+endif()
 install(TARGETS nbalauncher RUNTIME DESTINATION .)
 install(FILES $<TARGET_FILE:SDL3::SDL3> DESTINATION . RENAME ${NBA_SDL3_RUNTIME_NAME})
 if(NBA_HAVE_ENGINE)
@@ -92,3 +96,14 @@ set(NBA_CODEGEN_REVISION ${CMAKE_MATCH_1})
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/runtime/include/recomp_version.h)
 configure_file(${CMAKE_SOURCE_DIR}/packaging/recomplauncher.json.in ${CMAKE_BINARY_DIR}/recomplauncher.json @ONLY)
 install(FILES ${CMAKE_BINARY_DIR}/recomplauncher.json DESTINATION .)
+
+# On macOS, `cmake --install --strip` and the rpath rewrite invalidate the ad-hoc code signature
+# that Apple Silicon needs to run anything: sign the installed programs and SDL3 again.
+if(APPLE)
+  install(CODE "
+    foreach(f nbalauncher nbashowtime ${NBA_SDL3_RUNTIME_NAME})
+      if(EXISTS \"\${CMAKE_INSTALL_PREFIX}/\${f}\")
+        execute_process(COMMAND codesign --force --sign - \"\${CMAKE_INSTALL_PREFIX}/\${f}\" COMMAND_ERROR_IS_FATAL ANY)
+      endif()
+    endforeach()")
+endif()

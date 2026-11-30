@@ -49,6 +49,14 @@ page and in Big Picture mode, where the game starts full screen.
    unpacked (or pick another one).
 3. Press **Play**, or run `nbashowtime` from that folder.
 
+On macOS (Apple Silicon) the programs are not notarized by Apple, so macOS refuses to open them
+straight from a download. After unpacking, clear the download flag on the folder once, in
+Terminal:
+```bash
+xattr -dr com.apple.quarantine ~/Downloads/NBAShowtime-Recomp-*-macOS-arm64
+```
+(use the folder you unpacked). Then run `nbalauncher` from Terminal or double-click it in Finder.
+
 The ROM set must contain:
 
 | file | check |
@@ -75,7 +83,7 @@ changed in the menu (Controls).
 | key | action |
 |---|---|
 | Esc, or L3 + R3 | menu: pause, settings, quit |
-| F11 or Alt+Enter | toggle fullscreen |
+| F11 or Alt+Enter (Option+Return on a Mac) | toggle fullscreen |
 | F2 | cycle aspect ratio: Auto (default), 4:3, 16:10, 16:9, 21:9, 32:9 |
 | - / = | volume down / up |
 | F9 | service credit |
@@ -108,7 +116,8 @@ The game starts in free play on a 4-player cabinet; both can be changed under Ga
 
 Settings changed in the menu are saved to `settings.ini` next to the executable if one is already
 there (RecompLauncher creates it), otherwise in your user data folder
-(`~/.local/share/NBAShowtimeRecomp/` on Linux, `%APPDATA%\NBAShowtimeRecomp\` on Windows). The
+(`~/.local/share/NBAShowtimeRecomp/` on Linux, `%APPDATA%\NBAShowtimeRecomp\` on Windows,
+`~/Library/Application Support/NBAShowtimeRecomp/` on macOS). The
 game's own saved data goes in the same folder: `nvram.bin` and `disk.bin` (`--save-dir DIR` puts
 them elsewhere, `--no-save` keeps nothing). Options given on the command line apply to that run
 only. Without a terminal to print to, the game writes its messages to `logs/nbashowtime.log` in
@@ -123,7 +132,7 @@ If the sound crackles, raise `audio_buffer_ms` under `[audio]` in `settings.ini`
 |---|---|
 | Linux | working, tested end to end |
 | Windows | engine and launcher build with clang/MinGW; the launcher's command-line build and the game run; not yet played through |
-| macOS | planned |
+| macOS | Apple Silicon: engine, launcher and the launcher's build run; boots to the attract mode and into a game with sound. Not yet played through. Intel Macs build from source |
 | Android | planned (game library cross-built on desktop) |
 
 ## Building from source
@@ -140,6 +149,9 @@ cmake --build build-clang
 This builds the engine (`nbashowtime`) and the launcher (`build-clang/launcher/nbalauncher`).
 The launcher needs [Zig](https://ziglang.org) 0.17, either unpacked into `toolchain/zig/` or
 on `PATH`. Run the launcher from the build tree and it uses the engine you just built.
+
+On macOS, install the tools with Homebrew (`brew install cmake ninja zig sdl3`) and use the
+system clang: `cmake -S . -B build -G Ninja && cmake --build build`.
 
 If you cloned without `--recursive`, fetch the libchdr submodule with
 `git submodule update --init`.

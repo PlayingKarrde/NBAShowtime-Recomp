@@ -49,8 +49,11 @@
 //                  the boot state with the host's operator adjustments, and saves nothing else.
 #include <math.h>
 #include <stdarg.h>
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include <execinfo.h>
+#endif
+#ifdef __APPLE__
+#include <mach-o/dyld.h> /* _NSGetExecutablePath */
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -743,6 +746,12 @@ static void restart_with(const char* const* extra) {
   _execv(g_argv[0], (const char* const*)av);
 #elif defined(__linux__)
   execv("/proc/self/exe", av);
+#elif defined(__APPLE__)
+  {
+    char self[4096];
+    uint32_t size = sizeof self;
+    execv(_NSGetExecutablePath(self, &size) == 0 ? self : g_argv[0], av);
+  }
 #else
   execv(g_argv[0], av);
 #endif
@@ -954,7 +963,7 @@ static void stall_report(void) {
   for (int k = 0; k < 96; ++k) fprintf(stderr, "%s%08X", k % 12 ? " " : "\n  ", recomp_call_ring[(recomp_call_pos - 1 - (uint32_t)k) & (RECOMP_CALL_RING - 1)]);
   fprintf(stderr, "\n");
 #endif
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
   {
     /* host stack: the generated func_XXXXXXXX frames show where the game is waiting */
     void* frames[64];

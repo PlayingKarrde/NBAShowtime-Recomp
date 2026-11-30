@@ -17,6 +17,10 @@
 #if defined(__SSE__) || defined(_M_X64) || defined(_M_IX86_FP)
 #include <xmmintrin.h>
 #define HAVE_MXCSR 1
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define HAVE_FPCR 1
+static inline uint64_t fpcr_get(void) { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
+static inline void fpcr_set(uint64_t v) { __asm__ volatile("msr fpcr, %0" : : "r"(v)); }
 #endif
 
 #define BIOS_EXC_FRAME 0x8002B710u
@@ -48,6 +52,14 @@ void recomp_fpu_host_sync(void) {
   csr |= rc[host_fcsr & 3u];
   if (host_fcsr & (1u << 24)) csr |= 0x8000u | 0x0040u; /* FS: flush results and inputs */
   _mm_setcsr(csr);
+#elif defined(HAVE_FPCR)
+  if (host_fcsr == 0xFFFFFFFFu) return;
+  uint64_t fpcr = fpcr_get();
+  fpcr &= ~((3ull << 22) | (1ull << 24)); /* RMode, FZ */
+  static const uint64_t rm[4] = {0ull, 3ull, 1ull, 2ull}; /* RN RZ RP RM -> FPCR RMode (RN RP RM RZ) */
+  fpcr |= rm[host_fcsr & 3u] << 22;
+  if (host_fcsr & (1u << 24)) fpcr |= 1ull << 24; /* FS: FZ flushes results and inputs */
+  fpcr_set(fpcr);
 #endif
 }
 

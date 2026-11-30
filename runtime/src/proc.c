@@ -11,6 +11,12 @@
 // Every program the BIOS can exec (the game, the operator menu DIAG.EXE) has its own copy of this
 // scheduler. exec (recomp_exec) throws away the old program's processes and starts the new
 // program's main thread on a fresh fiber, so going back and forth never nests host stacks.
+#if defined(__APPLE__) && !defined(_XOPEN_SOURCE)
+/* macOS keeps the (deprecated, but working) ucontext routines behind _XOPEN_SOURCE, which also
+   sizes ucontext_t to hold the machine context; _DARWIN_C_SOURCE keeps MAP_ANONYMOUS visible. */
+#define _XOPEN_SOURCE 700
+#define _DARWIN_C_SOURCE
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +30,9 @@ typedef LPVOID HostFiber;
 #else
 #include <sys/mman.h>
 #include <ucontext.h>
+#ifdef __APPLE__
+#pragma clang diagnostic ignored "-Wdeprecated-declarations" /* getcontext & co. still work */
+#endif
 typedef struct { ucontext_t uc; void* stack; size_t stack_size; } HostFiberImpl;
 typedef HostFiberImpl* HostFiber;
 #endif
