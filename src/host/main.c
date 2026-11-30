@@ -612,12 +612,17 @@ static void handle_events(void) {
 static double g_pace_sleep_ms; /* --perf */
 
 static void pace(void) {
+  /* online: time spent waiting for the others' inputs moves our clock back. This machine was
+     ahead of them; catching up would put it ahead again, so it waits again, every few frames */
+  H.wall_base_ns += netplay_take_wait();
   const double virt = g_vegas.cop0.cycles / 125e6;
   const uint64_t now = SDL_GetTicksNS();
   const double wall = (now - H.wall_base_ns) / 1e9;
   const double ahead = (virt - H.virt_base) - wall;
   if (ahead > 0) {
-    SDL_DelayPrecise((uint64_t)(ahead * 1e9));
+    /* online: keep handling the others' packets while we wait for the next frame */
+    if (netplay_active()) netplay_sleep_until(now + (uint64_t)(ahead * 1e9));
+    else SDL_DelayPrecise((uint64_t)(ahead * 1e9));
     g_pace_sleep_ms += ahead * 1e3;
   }
   else if (ahead < -0.25) { /* fell behind (loading, slow host): don't try to catch up */

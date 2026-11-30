@@ -103,6 +103,15 @@ the records in a save.
 - **Desync check:** every 120 vblanks each machine hashes main RAM; guests send theirs to the host
   and the host sends its own to the guests. A mismatch prints "DESYNC" and shows in the window
   title. Nothing recovers from it.
+- **Keeping time:** each machine paces itself to its own clock. A machine that has to wait for
+  the others' inputs moves its clock back by that wait instead of racing to catch up (which only
+  put it ahead again, to wait again a few frames later: slow, stuttering play and broken-up sound).
+  Machines listen for packets while they wait for their next frame, the host passes each vblank's
+  inputs on the moment everyone's are in, and waits wake as soon as a packet arrives (on Windows
+  the system timer is set to 1 ms for this). The log reports waits every 10 s when there were any
+  (`netplay: last 10 s: waited 44 ms for the others (3 stalls over 2 ms, worst 16 ms)`) and a total
+  at the end. Measured on one machine with a simulated 15 ms ping (delay 2) and 30 ms (delay 3):
+  full speed, 1 to 9 stalls in 35 s, 1 to 3 audio underruns.
 - **Testing:** `NBA_NET_LAG=ms` delays every packet sent and `NBA_NET_DROP=percent` drops that
   share. `NBA_NET_NO_PUNCH=1` makes a guest ignore punch answers, so it uses the lobby's relay.
   `NBA_NET_START_AFTER=seconds` presses Start in a `--wait-start` room that long after the first

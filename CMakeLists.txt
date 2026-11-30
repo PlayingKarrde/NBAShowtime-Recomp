@@ -81,7 +81,7 @@ if(SDL3_FOUND AND NOT RECOMP_TRACE_CALLS)
   target_link_libraries(nbashowtime PRIVATE recomp_runtime_engine SDL3::SDL3 m)
   set_target_properties(nbashowtime PROPERTIES ENABLE_EXPORTS ON) # symbol names in stall reports
   if(WIN32)
-    target_link_libraries(nbashowtime PRIVATE ws2_32) # netplay sockets
+    target_link_libraries(nbashowtime PRIVATE ws2_32 winmm) # netplay sockets, 1 ms timer
     # A GUI program: no console window behind the game (main.c attaches to a parent terminal).
     set_target_properties(nbashowtime PROPERTIES WIN32_EXECUTABLE ON)
   elseif(NOT APPLE)

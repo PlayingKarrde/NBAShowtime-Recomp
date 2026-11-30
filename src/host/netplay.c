@@ -88,6 +88,10 @@ static struct {
   NetPumpFn pump;
   NetStatusFn status;
   char summary[128];
+  /* time spent waiting for the others' inputs (logged now and then, and at the end) */
+  uint64_t wait_ns, wait_worst_ns, wait_ns_all;
+  uint32_t stalls, stalls_all, stat_from;
+  uint64_t wait_untaken;
   /* the waiting room (netplay_start) */
   int connecting, start_requested, starting;
   char status_text[160];
@@ -757,12 +761,13 @@ int netplay_room_code(const char* s, char* out) {
 }
 
 /* host: merge every vblank for which all inputs are in */
-static void host_merge(void) {
+static int host_merge(void) { /* returns 1 if it merged anything */
+  const uint32_t had = N.merged_have;
   for (;;) {
     const uint32_t f = N.merged_have;
-    if (f >= N.local_have) return;
+    if (f >= N.local_have) return N.merged_have != had;
     for (int i = 0; i < N.npeers; ++i)
-      if (N.peer[i].alive && N.peer[i].have_input <= f) return;
+      if (N.peer[i].alive && N.peer[i].have_input <= f) return N.merged_have != had;
     uint16_t* m = N.merged[f % RING];
     for (int s = 0; s < 4; ++s) m[s] = INPUT_PLAYER_NEUTRAL;
     for (int k = 0; k < N.nslots; ++k) m[N.slot[k]] = N.local[f % RING][k];
@@ -777,7 +782,8 @@ static void service(int force_send) {
   poll_net();
   if (!N.active) return;
   const uint64_t now = SDL_GetTicksNS();
-  if (N.hosting) host_merge();
+  /* the host passes a vblank's inputs on as soon as everyone's are in: every ms counts */
+  if (N.hosting && host_merge()) force_send = 1;
   for (int i = 0; i < N.npeers; ++i) {
     Peer* p = &N.peer[i];
     if (!p->alive) continue;
@@ -1157,7 +1163,7 @@ void netplay_frame(uint64_t vblank, InputFrame* io) {
   uint64_t last_pump = t0;
   int shown = 0;
   while (N.active && N.merged_have <= f) {
-    SDL_Delay(1);
+    net_wait(N.sock, 1000); /* wakes as soon as a packet arrives */
     service(0);
     const uint64_t now = SDL_GetTicksNS();
     if (now - last_pump > 10000000ull) { if (N.pump) N.pump(); last_pump = now; }
@@ -1171,12 +1177,41 @@ void netplay_frame(uint64_t vblank, InputFrame* io) {
     }
   }
   if (shown) set_status("");
+  const uint64_t waited = SDL_GetTicksNS() - t0;
+  N.wait_ns += waited, N.wait_ns_all += waited, N.wait_untaken += waited;
+  if (waited > 2000000ull) N.stalls++, N.stalls_all++;
+  if (waited > N.wait_worst_ns) N.wait_worst_ns = waited;
+  if (f - N.stat_from >= 570) { /* every 10 s: how much the others held us up */
+    if (N.stalls)
+      fprintf(stderr, "netplay: last 10 s: waited %.0f ms for the others (%u stalls over 2 ms, worst %.0f ms)\n", N.wait_ns / 1e6,
+              N.stalls, N.wait_worst_ns / 1e6);
+    N.wait_ns = N.wait_worst_ns = 0, N.stalls = 0, N.stat_from = f;
+  }
   if (!N.active) return; /* gone offline: keep the local controls */
   InputFrame m;
   memset(&m, 0, sizeof m);
   for (int s = 0; s < 4; ++s) input_player_set(&m, s, N.merged[f % RING][s]);
   *io = m;
   if (f % 57 == 0) make_summary();
+}
+
+uint64_t netplay_take_wait(void) {
+  const uint64_t w = N.wait_untaken;
+  N.wait_untaken = 0;
+  return w;
+}
+
+void netplay_sleep_until(uint64_t deadline) {
+  for (;;) {
+    const uint64_t now = SDL_GetTicksNS();
+    if (now >= deadline) return;
+    const uint64_t left = deadline - now;
+    if (!N.active || left < 1500000ull) { SDL_DelayPrecise(left); return; }
+    /* leave the last ms to SDL_DelayPrecise; wake at least every 4 ms for resends and tests' lag */
+    const uint64_t us = (left - 1000000ull) / 1000;
+    net_wait(N.sock, (int64_t)(us < 4000 ? us : 4000));
+    service(0);
+  }
 }
 
 void netplay_idle(int paused) {
@@ -1208,6 +1243,9 @@ void netplay_idle(int paused) {
 void netplay_stop(void) {
   if (!N.started) return;
   N.started = 0;
+  if (N.merged_have)
+    fprintf(stderr, "netplay: %u vblanks online; waited %.1f s in all for the others (%u stalls over 2 ms)\n", N.merged_have,
+            N.wait_ns_all / 1e9, N.stalls_all);
   for (int r = 0; r < 3; ++r)
     for (int i = 0; i < N.npeers; ++i)
       if (N.peer[i].alive) { Pkt k; begin(&k, P_BYE); xmit(&N.peer[i].addr, k.b, k.n); }

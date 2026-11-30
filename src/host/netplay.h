@@ -65,6 +65,12 @@ int netplay_active(void);
    controllers) and comes back as every player's inputs for this vblank. Blocks until known. */
 void netplay_frame(uint64_t vblank, InputFrame* io);
 void netplay_idle(int paused);  /* call while the game is paused here (the menu) */
+/* sleep until SDL_GetTicksNS() reaches `deadline`, handling the other machines' packets as they
+   arrive (the host passes inputs on at once rather than at its next vblank) */
+void netplay_sleep_until(uint64_t deadline);
+/* ns spent waiting for the others since the last call: the caller's frame clock should give
+   that time up rather than catch up on it (racing ahead again would only mean waiting again) */
+uint64_t netplay_take_wait(void);
 void netplay_stop(void);        /* tell the others and close */
 const char* netplay_summary(void); /* "Online: P1 · 34 ms · delay 2" */
 /* The waiting room, while netplay_start is connecting (its pump callback can draw it). */

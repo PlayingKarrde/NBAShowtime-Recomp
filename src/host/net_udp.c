@@ -8,6 +8,7 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mmsystem.h>
 typedef int socklen_t;
 #else
 #include <arpa/inet.h>
@@ -15,6 +16,7 @@ typedef int socklen_t;
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -22,6 +24,9 @@ typedef int socklen_t;
 int net_init(void) {
 #ifdef _WIN32
   WSADATA w;
+  /* waits (select, Sleep) are otherwise rounded up to the 15.6 ms system tick: lockstep waits
+     for packets many times a second, so ask for 1 ms for as long as the program runs */
+  timeBeginPeriod(1);
   return WSAStartup(MAKEWORD(2, 2), &w) == 0 ? 0 : -1;
 #else
   return 0;
@@ -96,6 +101,15 @@ int net_recv(int sock, NetAddr* from, void* buf, int cap) {
   from->ip = a.sin_addr.s_addr;
   from->port = ntohs(a.sin_port);
   return n;
+}
+
+int net_wait(int sock, int64_t us) {
+  if (us < 0) us = 0;
+  fd_set r;
+  FD_ZERO(&r);
+  FD_SET(sock, &r);
+  struct timeval tv = {(long)(us / 1000000), (long)(us % 1000000)};
+  return select(sock + 1, &r, NULL, NULL, &tv) > 0;
 }
 
 int net_addr_equal(const NetAddr* a, const NetAddr* b) { return a->ip == b->ip && a->port == b->port; }
