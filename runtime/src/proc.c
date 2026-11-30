@@ -124,10 +124,64 @@ static Proc* find_resumable(uint32_t ra, uint32_t sp) {
   return NULL;
 }
 
+/* ---- dead processes ----
+   A process killed by another one is just unlinked from the game's process list: it never runs
+   its exit, so its fiber stays suspended and would hold a slot forever (a long session, e.g. a
+   finished game followed by a new one, used to run out of slots). The guest list is the truth.
+   Every program's sleep routine starts `lui t0, hi; addiu t0, t0, lo`, loading the address of the
+   scheduler's current-process pointer; the list head is the word 8 bytes before it. A process
+   struct links to the next at +0 and keeps its saved stack pointer (our resume_sp) at +8. */
+static int guest_r32(uint32_t addr, uint32_t* v) {
+  const uint32_t p = recomp_phys(addr);
+  if ((addr & 3) || p > RECOMP_RAM_SIZE - 4) return 0;
+  memcpy(v, recomp_rdram + p, 4);
+  return 1;
+}
+
+static int proc_list_head(uint32_t* head) {
+  const RecompProgram* prog = recomp_program();
+  uint32_t lui, addiu;
+  if (!prog || !guest_r32(prog->proc_sleep, &lui) || !guest_r32(prog->proc_sleep + 4, &addiu)) return 0;
+  if ((lui >> 16) != 0x3C08u || (addiu >> 16) != 0x2508u) return 0; /* lui t0 / addiu t0, t0 */
+  const uint32_t cur = (lui << 16) + (uint32_t)(int32_t)(int16_t)(addiu & 0xFFFFu);
+  *head = cur - 8;
+  return 1;
+}
+
+/* Frees the fibers of suspended processes that are no longer in the game's process list.
+   Returns how many were freed. */
+static int reap_dead_procs(void) {
+  uint32_t node, live_sp[MAX_PROCS * 4];
+  int live = 0;
+  if (!proc_list_head(&node) || !guest_r32(node, &node)) return 0;
+  while (node) {
+    uint32_t sp;
+    if (live == (int)(sizeof live_sp / sizeof live_sp[0])) return 0; /* list looks broken: keep all */
+    if (!guest_r32(node + 8, &sp) || !guest_r32(node, &node)) return 0;
+    live_sp[live++] = sp;
+  }
+  int freed = 0;
+  for (int i = 0; i < MAX_PROCS; ++i) {
+    Proc* p = &procs[i];
+    if (!p->used || !p->suspended || p == current) continue;
+    int alive = 0;
+    for (int j = 0; j < live && !alive; ++j) alive = live_sp[j] == p->resume_sp;
+    if (alive) continue;
+    fiber_destroy(p->fiber);
+    memset(p, 0, sizeof *p);
+    ++freed;
+  }
+  if (freed) vegas_log("proc: freed %d fibers of killed processes (%d processes live)", freed, live);
+  return freed;
+}
+
 static Proc* new_proc(uint32_t entry) {
   Proc* p = NULL;
   for (int i = 0; i < MAX_PROCS && !p; ++i)
     if (!procs[i].used) p = &procs[i];
+  if (!p && reap_dead_procs() > 0)
+    for (int i = 0; i < MAX_PROCS && !p; ++i)
+      if (!procs[i].used) p = &procs[i];
   if (!p) /* recycle a fiber that can never run again */
     for (int i = 0; i < MAX_PROCS && !p; ++i)
       if (!procs[i].suspended && &procs[i] != current) {
