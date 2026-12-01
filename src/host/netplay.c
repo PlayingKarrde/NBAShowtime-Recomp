@@ -127,7 +127,7 @@ static void rstr(Rd* r, char* out, int n) { for (int i = 0; i < n; ++i) out[i] =
 #define MAX_RELAYED 8
 #define MAX_PUNCH 8
 #define PUNCH_NS 3000000000ull /* guest: no answer to punches for this long -> use the relay */
-enum { L_REGISTER = 1, L_ROOM, L_LOOKUP, L_PEER, L_GUEST, L_ERROR, L_RELAY, L_RELAYED, L_CLOSE, L_PUNCH, L_PUNCH_ACK };
+enum { L_REGISTER = 1, L_ROOM, L_LOOKUP, L_PEER, L_GUEST, L_ERROR, L_RELAY, L_RELAYED, L_CLOSE, L_PUNCH, L_PUNCH_ACK, L_LIST, L_ROOMS };
 
 static struct {
   int on;                 /* a lobby is configured and its address known */
@@ -137,6 +137,7 @@ static struct {
   uint32_t token, room;
   uint64_t reg_ns;
   int open_sent;          /* host: the "open" flag last registered */
+  int machines_sent;      /* host: the machine count last registered */
   char error[80];         /* the lobby's last error */
   int failed;             /* guest: the lobby said no */
   int warned;
@@ -644,8 +645,16 @@ static void poll_net(void) {
   }
 }
 
+/* host: machines in the room, ours included (shown in the room browser) */
+static int lobby_machines(void) {
+  int n = 1;
+  for (int i = 0; i < N.npeers; ++i) n += N.peer[i].alive;
+  return n;
+}
+
 /* host: keep the room registered (often until the lobby answers), and punch towards new guests */
 static void lobby_register(int open) {
+  const int machines = lobby_machines();
   Pkt k;
   lbegin(&k, L_REGISTER);
   w8(&k, LOBBY_VERSION);
@@ -653,16 +662,22 @@ static void lobby_register(int open) {
   w32(&k, L.token);
   w8(&k, (uint32_t)open);
   waddr(&k, &L.local);
+  w8(&k, (uint32_t)(N.cfg.listed != 0));
+  w8(&k, (uint32_t)machines);
+  wstr(&k, N.cfg.listed ? N.cfg.name : "", 16); /* the lobby gets a name only for a public room */
   lpad(&k);
   net_send(N.sock, &L.addr, k.b, k.n);
   L.reg_ns = SDL_GetTicksNS();
   L.open_sent = open;
+  L.machines_sent = machines;
 }
 
 static void lobby_tick(int open) {
   if (!L.on || !N.hosting) return;
   const uint64_t now = SDL_GetTicksNS();
-  if (open != L.open_sent || now - L.reg_ns > (L.code[0] ? 5000000000ull : 500000000ull)) lobby_register(open);
+  if (open != L.open_sent || (N.cfg.listed && lobby_machines() != L.machines_sent) ||
+      now - L.reg_ns > (L.code[0] ? 5000000000ull : 500000000ull))
+    lobby_register(open);
   for (int i = 0; i < L.npunch; ++i) {
     if (now > L.punch[i].until || now - L.punch[i].last < 100000000ull) continue;
     Pkt k;
@@ -1259,4 +1274,134 @@ void netplay_stop(void) {
 const char* netplay_summary(void) {
   if (!N.active) return "";
   return N.summary;
+}
+
+/* ---- the room browser: the lobby's public rooms ---- */
+#define LOBBY_LIST_MIN 512 /* LIST is padded to this: the lobby's ROOMS answer is never bigger */
+#define BROWSE_EVERY_NS 3000000000ull
+#define BROWSE_GIVE_UP_NS 5000000000ull
+
+/* Looking the lobby's name up can take a while (DNS): a thread does it, so the menu keeps
+   drawing. A job the browser stops waiting for is freed by its thread. */
+typedef struct {
+  char host[64];
+  NetAddr addr;
+  int ok;
+  SDL_AtomicInt state; /* 0 = resolving, 1 = done, 2 = nobody is waiting */
+} Resolve;
+
+static int resolve_thread(void* data) {
+  Resolve* j = data;
+  j->ok = net_resolve(j->host, NETPLAY_LOBBY_PORT, &j->addr) == 0;
+  if (!SDL_CompareAndSwapAtomicInt(&j->state, 0, 1)) SDL_free(j);
+  return 0;
+}
+
+static struct {
+  int on, sock;
+  char lobby[64];
+  uint64_t build;
+  Resolve* job;
+  NetAddr addr;
+  int have_addr;
+  uint64_t asked_ns, heard_ns, started_ns;
+  int asked_any;
+  NetBrowse view;
+} B = {.sock = -1};
+
+static void browse_ask(uint16_t first) {
+  Pkt k;
+  lbegin(&k, L_LIST);
+  w8(&k, LOBBY_VERSION);
+  w64(&k, B.build);
+  w16(&k, first);
+  while (k.n < LOBBY_LIST_MIN) w8(&k, 0);
+  net_send(B.sock, &B.addr, k.b, k.n);
+}
+
+static void browse_packet(const uint8_t* b, int n) {
+  Rd r = {b, n, 0, 0};
+  if (r32(&r) != LOBBY_MAGIC || r8(&r) != L_ROOMS) return;
+  const int total = (int)r16(&r), first = (int)r16(&r), count = (int)r8(&r);
+  if (r.bad) return;
+  if (first == 0) B.view.total = total;
+  for (int i = 0; i < count; ++i) {
+    char code[NETPLAY_CODE_LEN], name[16];
+    for (int c = 0; c < NETPLAY_CODE_LEN; ++c) code[c] = (char)r8(&r);
+    const int machines = (int)r8(&r);
+    for (int c = 0; c < 16; ++c) {
+      const uint32_t ch = r8(&r);
+      name[c] = ch >= 0x20 && ch < 0x7F ? (char)ch : 0;
+    }
+    name[15] = 0;
+    if (r.bad) return;
+    const int at = first + i;
+    if (at >= NETPLAY_BROWSE_MAX) break;
+    memcpy(B.view.room[at].code, code, NETPLAY_CODE_LEN);
+    B.view.room[at].code[NETPLAY_CODE_LEN] = 0;
+    snprintf(B.view.room[at].name, sizeof B.view.room[at].name, "%s", name[0] ? name : "Player");
+    B.view.room[at].machines = machines < 1 ? 1 : machines > 4 ? 4 : machines;
+  }
+  B.view.nrooms = B.view.total < NETPLAY_BROWSE_MAX ? B.view.total : NETPLAY_BROWSE_MAX;
+  /* the rest of the list, a page at a time */
+  const int next = first + count;
+  if (count > 0 && next < B.view.total && next < NETPLAY_BROWSE_MAX) browse_ask((uint16_t)next);
+  B.heard_ns = SDL_GetTicksNS();
+  B.view.state = NET_BROWSE_READY;
+}
+
+void netplay_browse_stop(void) {
+  if (B.job && !SDL_CompareAndSwapAtomicInt(&B.job->state, 0, 2)) SDL_free(B.job); /* else its thread frees it */
+  B.job = NULL;
+  if (B.sock >= 0) net_close(B.sock);
+  memset(&B, 0, sizeof B);
+  B.sock = -1;
+}
+
+void netplay_browse_refresh(void) { B.asked_ns = 0; }
+
+void netplay_browse(const char* lobby, uint64_t build, NetBrowse* out) {
+  if (!lobby) lobby = "";
+  if (B.on && (strcmp(B.lobby, lobby) || B.build != build)) netplay_browse_stop();
+  if (!B.on) {
+    B.on = 1;
+    snprintf(B.lobby, sizeof B.lobby, "%s", lobby);
+    B.build = build;
+    B.started_ns = SDL_GetTicksNS();
+    B.view.state = NET_BROWSE_FINDING;
+    if (!lobby[0] || net_init() != 0 || (B.sock = net_open(0)) < 0) B.view.state = NET_BROWSE_NO_LOBBY;
+    else if ((B.job = SDL_calloc(1, sizeof *B.job))) {
+      snprintf(B.job->host, sizeof B.job->host, "%s", lobby);
+      SDL_Thread* t = SDL_CreateThread(resolve_thread, "lobby resolve", B.job);
+      if (t) SDL_DetachThread(t);
+      else { SDL_free(B.job); B.job = NULL; B.view.state = NET_BROWSE_NO_LOBBY; }
+    } else B.view.state = NET_BROWSE_NO_LOBBY;
+  }
+  if (B.job && SDL_GetAtomicInt(&B.job->state) == 1) {
+    B.have_addr = B.job->ok;
+    B.addr = B.job->addr;
+    SDL_free(B.job);
+    B.job = NULL;
+    if (!B.have_addr) {
+      fprintf(stderr, "netplay: cannot find the lobby server %s\n", B.lobby);
+      B.view.state = NET_BROWSE_NO_LOBBY;
+    } else B.view.state = NET_BROWSE_ASKING;
+  }
+  if (B.have_addr) {
+    uint8_t buf[1500];
+    NetAddr from;
+    int n;
+    while ((n = net_recv(B.sock, &from, buf, sizeof buf)) > 0)
+      if (net_addr_equal(&from, &B.addr)) browse_packet(buf, n);
+    const uint64_t now = SDL_GetTicksNS();
+    if (!B.asked_ns || now - B.asked_ns > BROWSE_EVERY_NS) {
+      browse_ask(0);
+      B.asked_ns = now;
+      if (!B.asked_any) B.asked_any = 1, B.started_ns = now;
+    }
+    /* an older lobby without a room list, or none at that address, never answers */
+    if (!B.heard_ns && now - B.started_ns > BROWSE_GIVE_UP_NS) B.view.state = NET_BROWSE_NO_ANSWER;
+    else if (B.heard_ns && now - B.heard_ns > BROWSE_EVERY_NS + BROWSE_GIVE_UP_NS) B.view.state = NET_BROWSE_NO_ANSWER;
+  }
+  if (out) *out = B.view;
 }

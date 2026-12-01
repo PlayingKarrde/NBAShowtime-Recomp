@@ -44,6 +44,7 @@ typedef struct {
   char net_bring[8];  /* initials of a player record to bring ("" = none) */
   char net_pin[8];    /* its PIN: never saved */
   int net_show_info;  /* corner label with the connection summary */
+  int net_public;     /* host: list the room in the lobby's room browser (with net_name) */
 } Settings;
 
 /* How online games connect: through the lobby built into this build (NBA_DEFAULT_LOBBY), through

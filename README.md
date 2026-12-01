@@ -91,7 +91,8 @@ changed in the menu (Controls).
 
 ### Online play
 One player opens a room and the others join it, from the menu (Esc → Online: Create Room, then
-Join Room with the code; the host starts the game when everyone is in) or the command line:
+Join Room with the code, or pick a public room in Browse Rooms; the host starts the game when
+everyone is in) or the command line:
 ```bash
 nbashowtime --host --wait-start        # a room, with a code from the built-in lobby
 nbashowtime --join KQXRT --bring ALICE

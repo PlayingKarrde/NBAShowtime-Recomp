@@ -2,6 +2,8 @@
 #ifndef NBA_MENU_H
 #define NBA_MENU_H
 
+#include <stdint.h>
+
 #include <SDL3/SDL_video.h>
 
 /* What changed, for MenuHost.apply. */
@@ -20,6 +22,7 @@ typedef struct {
      online game (each restarts the program); NULL if online play isn't available */
   void (*online)(int what);
   const char* (*online_summary)(void); /* "" when not online */
+  uint64_t (*online_build)(void);     /* the game build hash online peers must share (room browser) */
 } MenuHost;
 
 enum { MENU_ONLINE_HOST, MENU_ONLINE_JOIN, MENU_ONLINE_LEAVE };

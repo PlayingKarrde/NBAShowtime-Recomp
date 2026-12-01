@@ -23,6 +23,7 @@ typedef struct {
   const char* lobby;      /* lobby server "host[:port]" (NULL or "" = none): room codes, hole
                              punching and the relay (tools/lobby/nbalobby.c) */
   int guests;             /* host: machines to wait for (1-3) */
+  int listed;             /* host: a public room, shown in the lobby's room browser with `name` */
   int wait_start;         /* host: a waiting room: up to 3 machines join, and the game starts
                              when netplay_request_start is called (guests is then ignored) */
   int slot;               /* first cabinet slot wanted (1-4), 0 = any */
@@ -99,5 +100,24 @@ void netplay_request_start(void);      /* host with wait_start: start with whoev
 /* `s` is a room code (5 letters, no I or O; any case) rather than an address: writes it in
    capitals to out (6 bytes) and returns 1 */
 int netplay_room_code(const char* s, char* out);
+
+/* The room browser: the lobby's public rooms for this game build. Call netplay_browse every
+   frame while it is shown (the first call starts asking; it asks again every few seconds), and
+   netplay_browse_stop when it closes. Uses its own socket: not while online. */
+#define NETPLAY_BROWSE_MAX 40
+enum { NET_BROWSE_FINDING, NET_BROWSE_ASKING, NET_BROWSE_READY, NET_BROWSE_NO_ANSWER, NET_BROWSE_NO_LOBBY };
+typedef struct {
+  int state;              /* NET_BROWSE_* */
+  int nrooms;             /* listed below (READY; also kept while asking again) */
+  int total;              /* public rooms at the lobby (can be more than NETPLAY_BROWSE_MAX) */
+  struct {
+    char code[NETPLAY_CODE_LEN + 1];
+    char name[16];        /* the host's player name */
+    int machines;         /* machines in the room (1-4), the host's included */
+  } room[NETPLAY_BROWSE_MAX];
+} NetBrowse;
+void netplay_browse(const char* lobby, uint64_t build, NetBrowse* out);
+void netplay_browse_refresh(void); /* ask again now */
+void netplay_browse_stop(void);
 
 #endif

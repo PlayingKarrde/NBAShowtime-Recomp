@@ -42,7 +42,8 @@
 //                  --guests N (host: machines to wait for, 1-3), --wait-start (host: a waiting
 //                  room for up to 3 machines; Enter / A starts the game, what the menu does), --slot N (cabinet player
 //                  slot wanted, 1-4), --players N (controllers on this machine that play),
-//                  --delay N (input delay in vblanks; default from the ping), --name NAME.
+//                  --delay N (input delay in vblanks; default from the ping), --name NAME,
+//                  --public (host, with a lobby: list the room in the room browser, with NAME).
 //                  --bring NAME[:PIN] brings one of your saved player records (repeat per
 //                  local player); in the game it is entered with PIN 0000, and its new stats go
 //                  back into your own save when you quit. An online game otherwise starts from
@@ -186,6 +187,7 @@ static struct {
   NetConfig net;
   char net_status[160];
   int net_connecting;     /* in netplay_start: before the game runs */
+  uint64_t browse_build;  /* the build hash an online game from here uses (room browser) */
   int net_was_active;     /* to notice the connection dropping */
   uint64_t net_lost_ns;   /* when it dropped: "Connection lost" banner for a while */
   uint64_t net_present_ns; /* net_pump's last re-present */
@@ -679,7 +681,7 @@ static char** g_argv;
 /* The online options (see the top of this file) and whether each takes a value. */
 static int online_arg(const char* a, const char* next) {
   if (!strcmp(a, "--host")) return next && next[0] >= '0' && next[0] <= '9' ? 2 : 1;
-  static const char* const flags[] = {"--wait-start"};
+  static const char* const flags[] = {"--wait-start", "--public"};
   for (size_t i = 0; i < sizeof flags / sizeof flags[0]; ++i)
     if (!strcmp(a, flags[i])) return 1;
   static const char* const with_value[] = {"--join", "--guests", "--slot", "--players", "--delay", "--name", "--bring"};
@@ -772,6 +774,7 @@ static void menu_online(int what) {
   if (what == MENU_ONLINE_HOST) {
     snprintf(port, sizeof port, "%d", g_settings.net_port);
     av[n++] = "--host", av[n++] = port, av[n++] = "--wait-start"; /* the waiting room: Enter starts */
+    if (g_settings.net_public) av[n++] = "--public";
   } else if (what == MENU_ONLINE_JOIN) {
     av[n++] = "--join", av[n++] = g_settings.net_address;
   }
@@ -790,6 +793,7 @@ static void menu_online(int what) {
 }
 
 static const char* menu_online_summary(void) { return netplay_summary(); }
+static uint64_t menu_online_build(void) { return H.browse_build; }
 
 /* Online, the menu pauses everyone: keep answering the other machines meanwhile. */
 static void net_check_lost(void);
@@ -802,7 +806,7 @@ static void run_menu(void) {
   H.menu_request = 0;
   if (H.audio) SDL_PauseAudioStreamDevice(H.audio);
   const MenuHost host = {H.window, menu_present, menu_frame_texture, menu_apply, menu_quit, menu_restart, menu_idle, menu_online,
-                         menu_online_summary};
+                         menu_online_summary, menu_online_build};
   if (menu_run(&host) != 0) fprintf(stderr, "the menu is unavailable (see above)\n");
   audio_restart(); /* resumes once a full buffer is queued again */
   /* game time continues from here: no catching up on the time spent paused */
@@ -1321,6 +1325,7 @@ int main(int argc, char** argv) {
     else if (ARG("--lobby")) lobby_arg = next;
     else if (ARG("--guests")) H.net.guests = atoi(next);
     else if (!strcmp(a, "--wait-start")) H.net.wait_start = 1;
+    else if (!strcmp(a, "--public")) H.net.listed = 1;
     else if (ARG("--slot")) H.net.slot = atoi(next);
     else if (ARG("--players")) H.net.local_players = atoi(next);
     else if (ARG("--delay")) H.net.delay = atoi(next);
@@ -1409,6 +1414,11 @@ int main(int argc, char** argv) {
   if (load_entry(&ctx, ram, regs) != 0) return EXIT_NO_DATA;
   /* online peers must run the same game: the boot snapshot, code revision and protocol */
   H.net.build = state_hash(recomp_rdram, RECOMP_RAM_SIZE, (uint64_t)RECOMP_CODEGEN_REVISION << 32 | NETPLAY_PROTOCOL);
+  { /* what an online game here would use (setup_online_save adds the same): the room browser
+       lists the rooms of this build only */
+    static uint8_t factory[CMOS_IMAGE_SIZE];
+    H.browse_build = H.net.build ^ (cmos_read_disk(factory) == 0 ? state_hash(factory, sizeof factory, 1) : 0);
+  }
   apply_dip_switches();
   recomp_exec_started_hook = on_exec_started;
   recomp_exec_unknown_hook = reboot_to_game;

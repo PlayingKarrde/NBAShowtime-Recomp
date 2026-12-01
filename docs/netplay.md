@@ -14,6 +14,10 @@ One player opens a room, the others join it. In the game: Esc → Online.
   once everyone is in; Esc (B) closes the room and goes back offline.
 - **Join Room** with the code typed in above it. A guest sees the same room and waits for the
   host to start; Esc (B) leaves.
+- **Browse Rooms** lists the public rooms waiting for players (with a lobby, for the same game
+  build): the host's name, how many machines are in it and its code. Enter (A) joins one. The
+  list updates every 3 s. A room is public when its host has **Public Room** on (the default,
+  further down the page); with it off, only players given the code can join.
 - Up to three other machines can join. One that leaves before the start frees its slot.
 - **Connection** (further down the page) picks how games connect:
   - **Built-in Lobby** (the default): the lobby this build was made with, CMake
@@ -44,6 +48,7 @@ nbashowtime --lobby off --join 203.0.113.7  # ... and join by address (or HOST:P
 | `--players N` | controllers on this machine that play (couch players; default 1) |
 | `--delay N` | input delay in vblanks (default: from the ping) |
 | `--name NAME` | the name the others see |
+| `--public` | host, with a lobby: list the room in Browse Rooms, with your name (Create Room adds it when Public Room is on; `online_public` in settings.ini) |
 | `--bring NAME[:PIN]` | bring one of your saved player records (repeat per local player) |
 
 - **Connecting:** through a lobby, nobody needs to forward a port (see [The lobby](#the-lobby)),
@@ -168,9 +173,16 @@ How a game is set up through it (`src/host/netplay.c`, lobby section):
    The relay only forwards between machines in the same room, up to 300 KB/s per room. Measured
    relay traffic is about 40 bytes per packet on average (a merged frame packet is under 400),
    roughly 5 KB/s each way per guest at 57 Hz.
+5. **Room list:** a public room's REGISTER also carries the host's name and how many machines
+   are in the room (the host registers again as soon as that changes). Browse Rooms sends LIST
+   from its own socket with the build hash; the lobby answers ROOMS with that build's public
+   rooms still open to join, 20 at a time. LIST is padded to 512 bytes, more than ROOMS can be.
+   An older lobby ignores LIST (the browser then says the lobby isn't answering) and an older
+   game registers private rooms, so both still work with the new ones for room codes.
 
 Privacy: player names never reach the lobby (they travel only in HELLO and SESSION, machine to
-machine, or inside relayed packets it doesn't read). The lobby holds a room's code, the machines'
+machine, or inside relayed packets it doesn't read), except the host's name for a public room,
+which the lobby shows to anyone browsing with the same game build. The lobby holds a room's code, the machines'
 addresses and the build hash only while the room lives, and logs room codes and counts, never
 addresses.
 

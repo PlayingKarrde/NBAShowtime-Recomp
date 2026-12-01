@@ -7,7 +7,8 @@
 // Nothing goes on the network: sendto is replaced by a function that keeps the last packet.
 // Input: records of [u8 who][u8 time step][u8 length][payload]. "who" picks one of four
 // addresses; a LOOKUP whose code is "?????" gets the code of the first open room (a fuzzer can't
-// guess a random code), and a RELAY to 0.0.0.0:0 goes to one of the room's members.
+// guess a random code), a RELAY to 0.0.0.0:0 goes to one of the room's members, and a LIST is
+// zero-padded to the 512 bytes the lobby requires.
 #define _DEFAULT_SOURCE
 #include <stddef.h>
 #include <stdint.h>
@@ -54,6 +55,10 @@ int LLVMFuzzerTestOneInput(const uint8_t* d, size_t n) {
       const Addr to = k_who[pkt[8] & 3];
       memcpy(pkt + 9, &to.ip, 4);
       pkt[13] = (uint8_t)to.port, pkt[14] = (uint8_t)(to.port >> 8);
+    }
+    if (len >= 5 && pkt[4] == L_LIST && len < LIST_MIN) { /* records are at most 255 bytes: pad LIST */
+      memset(pkt + len, 0, LIST_MIN - len);
+      len = LIST_MIN;
     }
     handle(from, pkt, (int)len, now);
     expire(now);

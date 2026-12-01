@@ -84,6 +84,7 @@ void settings_defaults(Settings* s) {
   s->net_guests = 1;
   s->net_conn = -1; /* not in the file yet: settings_load decides */
   s->net_show_info = 1;
+  s->net_public = 1;
 }
 
 static const char* pad_input_name(int bit) {
@@ -137,6 +138,7 @@ static void parse_line(Settings* s, char* key, char* val) {
     s->net_conn = !SDL_strcasecmp(val, "direct") ? NET_CONN_DIRECT : !SDL_strcasecmp(val, "custom") ? NET_CONN_CUSTOM : NET_CONN_LOBBY;
   else if (!strcmp(key, "online_slot")) s->net_slot = !SDL_strcasecmp(val, "any") ? 0 : SDL_clamp(atoi(val), 0, 4);
   else if (!strcmp(key, "online_delay")) s->net_delay = !SDL_strcasecmp(val, "auto") ? 0 : SDL_clamp(atoi(val), 0, 10);
+  else if (!strcmp(key, "online_public")) s->net_public = on_off(val);
   else if (!strcmp(key, "online_bring")) snprintf(s->net_bring, sizeof s->net_bring, "%s", val);
   else if (!strcmp(key, "online_show_info")) s->net_show_info = on_off(val);
   else if (!strncmp(key, "key.p", 5) && key[5] >= '1' && key[5] < '1' + KB_PLAYERS && key[6] == '.') {
@@ -295,6 +297,7 @@ void settings_save(void) {
   else fprintf(f, "online_slot = any\n");
   if (s.net_delay) fprintf(f, "online_delay = %d\n", s.net_delay);
   else fprintf(f, "online_delay = auto\n");
-  fprintf(f, "online_bring = %s\nonline_show_info = %s\n", s.net_bring, s.net_show_info ? "on" : "off");
+  fprintf(f, "online_bring = %s\nonline_show_info = %s\nonline_public = %s\n", s.net_bring, s.net_show_info ? "on" : "off",
+          s.net_public ? "on" : "off");
   fclose(f);
 }

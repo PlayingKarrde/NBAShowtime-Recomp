@@ -6,16 +6,20 @@
 // routers' NAT mappings ("hole punching"). When that fails, the lobby relays the game's packets
 // between the room's machines.
 //
-// Privacy: the lobby never receives player names; it only holds a room's code, the machines'
-// addresses and the game build hash, and forgets them when the room goes (the host closes it, or
-// 30 s without hearing from the host). It logs counts and room codes, never addresses.
+// Privacy: the lobby holds a room's code, the machines' addresses and the game build hash, and
+// forgets them when the room goes (the host closes it, or 30 s without hearing from the host). A
+// public room (listed in the game's room browser) also gives the host's player name and how many
+// machines are in it, which anyone with the same game build can see; other player names never
+// reach the lobby. It logs counts and room codes, never addresses or names.
 //
 // Build: cc -O2 -o nbalobby tools/lobby/nbalobby.c   (Linux, macOS, BSD)
 // Run:   nbalobby [--port 7660] [--verbose]
 //
 // Packets (little endian; addresses as 4 raw bytes in network order + u16 port):
 //   u32 magic "NBAL", u8 type, then:
-//   REGISTER  host->lobby  u8 version, u64 build, u32 token (0 = new room), u8 open, addr local
+//   REGISTER  host->lobby  u8 version, u64 build, u32 token (0 = new room), u8 open, addr local,
+//                          u8 public, u8 machines (1-4), char name[16] (public rooms only)
+//                          (older games send zeros there: a private room)
 //   ROOM      lobby->host  u32 token, u32 room id, char code[5]
 //   LOOKUP    guest->lobby u8 version, char code[5], u64 build, addr local
 //   PEER      lobby->guest u32 room id, addr host public, addr host local
@@ -24,7 +28,11 @@
 //   RELAY     any->lobby   u32 room id, addr to, payload
 //   RELAYED   lobby->any   addr from, payload
 //   CLOSE     host->lobby  u32 token
-//   REGISTER and LOOKUP are zero-padded to at least 72 bytes (the biggest answer is 70).
+//   LIST      any->lobby   u8 version, u64 build, u16 first: the public rooms open to join
+//   ROOMS     lobby->any   u16 total, u16 first, u8 count, count x {char code[5], u8 machines,
+//                          char name[16]}: rooms [first, first + count) of the build's `total`
+//   REGISTER and LOOKUP are zero-padded to at least 72 bytes (the biggest answer to them is 70),
+//   LIST to 512 (ROOMS is at most 450).
 //   PUNCH / PUNCH_ACK: machine to machine (the lobby ignores them)
 // Keep in sync with the lobby client in src/host/netplay.c.
 #ifndef _DEFAULT_SOURCE
@@ -57,7 +65,11 @@
 #define REQUEST_MIN 72         /* REGISTER and LOOKUP are padded to this: no answer is bigger, so a
                                   forged source address gets no more traffic than was sent */
 
-enum { L_REGISTER = 1, L_ROOM, L_LOOKUP, L_PEER, L_GUEST, L_ERROR, L_RELAY, L_RELAYED, L_CLOSE, L_PUNCH, L_PUNCH_ACK };
+#define LIST_MIN 512          /* LIST is padded to this: ROOMS is never bigger */
+#define LIST_PAGE 20           /* rooms per ROOMS answer: 10 + 20 * 22 = 450 bytes */
+#define NAME_LEN 16
+
+enum { L_REGISTER = 1, L_ROOM, L_LOOKUP, L_PEER, L_GUEST, L_ERROR, L_RELAY, L_RELAYED, L_CLOSE, L_PUNCH, L_PUNCH_ACK, L_LIST, L_ROOMS };
 enum { E_NO_ROOM = 1, E_CLOSED, E_BUILD, E_SLOW, E_SERVER_FULL, E_VERSION };
 
 /* no I, O, 0 or 1: easy to read out */
@@ -77,6 +89,9 @@ typedef struct {
   uint32_t token;
   uint64_t build;
   int open;
+  int listed;                /* public: shown by LIST */
+  int machines;              /* in the room, the host's included (as the host says) */
+  char name[NAME_LEN];       /* public rooms: the host's player name */
   Member host;
   Member guest[MAX_MEMBERS];
   double relay_tokens, relay_t;
@@ -247,6 +262,14 @@ static void handle(Addr from, const uint8_t* b, int n, double now) {
       const uint32_t token = r32(&r);
       const int open = (int)r8(&r);
       const Addr local = raddr(&r);
+      const int listed = r8(&r) != 0;
+      const int machines = (int)r8(&r);
+      char name[NAME_LEN];
+      for (int i = 0; i < NAME_LEN; ++i) {
+        const uint32_t c = r8(&r);
+        name[i] = c >= 0x20 && c < 0x7F ? (char)c : 0; /* printable ASCII only */
+      }
+      name[NAME_LEN - 1] = 0;
       if (r.bad || n < REQUEST_MIN) return;
       if (ver != VERSION) { send_error(from, E_VERSION, "different lobby version: update the game"); return; }
       Room* room = token ? room_by_host(from, token) : NULL;
@@ -261,6 +284,10 @@ static void handle(Addr from, const uint8_t* b, int n, double now) {
       }
       room->build = build;
       room->open = open;
+      room->listed = listed && name[0];
+      room->machines = machines < 1 ? 1 : machines > 4 ? 4 : machines;
+      if (room->listed) memcpy(room->name, name, NAME_LEN);
+      else memset(room->name, 0, NAME_LEN);
       room->host.local = local;
       room->host.seen = now;
       Pkt p;
@@ -330,6 +357,33 @@ static void handle(Addr from, const uint8_t* b, int n, double now) {
       send_to(to, &p);
       g_relayed_pkts++;
       g_relayed_bytes += (uint64_t)len;
+      return;
+    }
+    case L_LIST: {
+      const uint32_t ver = r8(&r);
+      const uint64_t build = r64(&r);
+      const int first = (int)r16(&r);
+      if (r.bad || n < LIST_MIN || ver != VERSION) return;
+      int total = 0, count = 0;
+      Pkt p;
+      begin(&p, L_ROOMS);
+      w16(&p, 0); /* total and count are filled in below */
+      w16(&p, (uint32_t)first);
+      w8(&p, 0);
+      for (int i = 0; i < MAX_ROOMS; ++i) {
+        const Room* room = &g_room[i];
+        if (!room->used || !room->listed || !room->open || room->build != build) continue;
+        if (total >= first && count < LIST_PAGE) {
+          wbytes(&p, room->code, CODE_LEN);
+          w8(&p, (uint32_t)room->machines);
+          wbytes(&p, room->name, NAME_LEN);
+          count++;
+        }
+        total++;
+      }
+      p.b[5] = (uint8_t)(total & 0xFF), p.b[6] = (uint8_t)(total >> 8);
+      p.b[9] = (uint8_t)count;
+      send_to(from, &p);
       return;
     }
     case L_CLOSE: {

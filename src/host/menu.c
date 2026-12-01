@@ -35,8 +35,8 @@ static const char* const k_page_names[PAGE_COUNT] = {"GAMEPLAY", "GRAPHICS", "AU
 
 enum { R_FREE_PLAY, R_CABINET, R_SKIP_BOOT, R_RESTART, R_DISPLAY, R_ASPECT, R_RES, R_VSYNC, R_FILTER, R_VOLUME, R_MUTE_BG, R_DEVICE, R_BIND, R_DEADZONE, R_RESET,
        R_NET_NAME, R_NET_PORT, R_NET_GUESTS, R_NET_HOST, R_NET_ADDRESS, R_NET_JOIN, R_NET_SLOT, R_NET_DELAY, R_NET_BRING, R_NET_PIN,
-       R_NET_INFO, R_NET_STATUS, R_NET_LEAVE, R_NET_LOBBY, R_NET_CONN };
-enum { K_CHOICE, K_TOGGLE, K_SLIDER, K_BIND, K_ACTION, K_TEXT, K_INFO };
+       R_NET_INFO, R_NET_STATUS, R_NET_LEAVE, R_NET_LOBBY, R_NET_CONN, R_NET_BROWSE, R_NET_PUBLIC, R_ROOM, R_ROOM_STATUS };
+enum { K_CHOICE, K_TOGGLE, K_SLIDER, K_BIND, K_ACTION, K_TEXT, K_INFO, K_ROOM };
 typedef struct {
   int id, arg, kind;
 } Row;
@@ -50,7 +50,7 @@ typedef struct {
   int kind, index;
 } Hit;
 
-enum { MAX_ROWS = 16, MAX_HITS = 64 };
+enum { MAX_ROWS = 48, MAX_HITS = 96 };
 
 static const struct { float aspect; const char* name; } k_aspects[] = {
     {0.0f, "Auto"}, {4.0f / 3.0f, "4:3"}, {16.0f / 10.0f, "16:10"}, {16.0f / 9.0f, "16:9"}, {21.0f / 9.0f, "21:9"}, {32.0f / 9.0f, "32:9"},
@@ -100,6 +100,9 @@ static struct {
   float clip[4]; /* the row list's clip rectangle (window pixels) */
   float ox, oy, k; /* canvas -> window: x = ox + cx * k */
   int ww, wh;
+  /* the room browser (Online page, Browse Rooms): its rows replace the page's */
+  int browsing, browse_from_row;
+  NetBrowse browse;
 } M;
 
 /* canvas units -> window pixels */
@@ -125,6 +128,25 @@ static const char* online_summary(void) {
   return s ? s : "";
 }
 static int online_now(void) { return online_summary()[0] != 0; }
+/* the room browser needs a lobby, and the game's build hash to ask it for */
+static int browse_available(void) { return M.host && M.host->online && M.host->online_build && settings_lobby(); }
+
+static void browse_close(void) {
+  if (!M.browsing) return;
+  netplay_browse_stop();
+  M.browsing = 0;
+  M.row_sel = M.browse_from_row;
+}
+
+static const char* browse_status(void) {
+  switch (M.browse.state) {
+    case NET_BROWSE_FINDING: return "Finding the lobby...";
+    case NET_BROWSE_ASKING: return "Asking the lobby...";
+    case NET_BROWSE_NO_ANSWER: return "The lobby isn't answering";
+    case NET_BROWSE_NO_LOBBY: return "Can't find the lobby server";
+    default: return "No public rooms right now";
+  }
+}
 
 static int build_rows(int page, Row* r) {
   int n = 0;
@@ -153,6 +175,11 @@ static int build_rows(int page, Row* r) {
       r[n++] = (Row){R_RESET, 0, K_ACTION};
       break;
     case PAGE_ONLINE:
+      if (M.browsing) {
+        for (int i = 0; i < M.browse.nrooms && n < MAX_ROWS; ++i) r[n++] = (Row){R_ROOM, i, K_ROOM};
+        if (!n) r[n++] = (Row){R_ROOM_STATUS, 0, K_INFO};
+        return n;
+      }
       if (online_now()) {
         r[n++] = (Row){R_NET_STATUS, 0, K_INFO};
         r[n++] = (Row){R_NET_LEAVE, 0, K_ACTION};
@@ -160,12 +187,14 @@ static int build_rows(int page, Row* r) {
         /* the two things people come here for first, then the details, then the plumbing */
         r[n++] = (Row){R_NET_NAME, 0, K_TEXT};
         r[n++] = (Row){R_NET_HOST, 0, K_ACTION};
+        if (browse_available()) r[n++] = (Row){R_NET_BROWSE, 0, K_ACTION};
         r[n++] = (Row){R_NET_ADDRESS, 0, K_TEXT};
         r[n++] = (Row){R_NET_JOIN, 0, K_ACTION};
         r[n++] = (Row){R_NET_SLOT, 0, K_CHOICE};
         r[n++] = (Row){R_NET_BRING, 0, K_TEXT};
         r[n++] = (Row){R_NET_PIN, 0, K_TEXT};
         r[n++] = (Row){R_NET_DELAY, 0, K_CHOICE};
+        if (settings_lobby()) r[n++] = (Row){R_NET_PUBLIC, 0, K_TOGGLE};
         r[n++] = (Row){R_NET_CONN, 0, K_CHOICE};
         if (g_settings.net_conn == NET_CONN_CUSTOM) r[n++] = (Row){R_NET_LOBBY, 0, K_TEXT};
         if (g_settings.net_conn == NET_CONN_DIRECT) r[n++] = (Row){R_NET_PORT, 0, K_TEXT};
@@ -208,6 +237,10 @@ static const char* row_label(const Row* r) {
     case R_NET_INFO: return "Show Connection Info";
     case R_NET_STATUS: return "Connection";
     case R_NET_LEAVE: return "Leave Online Game";
+    case R_NET_BROWSE: return "Browse Rooms";
+    case R_NET_PUBLIC: return "Public Room";
+    case R_ROOM: return r->arg < M.browse.nrooms ? M.browse.room[r->arg].name : "";
+    case R_ROOM_STATUS: return browse_status();
   }
   return "";
 }
@@ -279,6 +312,24 @@ static const char* row_help(const Row* r) {
     case R_NET_INFO: return "While online, show your player slot, ping and input delay in the corner of the screen.";
     case R_NET_STATUS: return "You are in an online game. Every machine pauses while one of them has this menu open.";
     case R_NET_LEAVE: return "Restart offline. The other players carry on without you.";
+    case R_NET_BROWSE: return "See the public rooms waiting for players and join one. Any game in progress will be lost when you join.";
+    case R_NET_PUBLIC:
+      return "On: rooms you host are listed in Browse Rooms with your name, so anyone can join. "
+             "Off: only players you give the room code to can join.";
+    case R_ROOM: {
+      static char buf[200];
+      if (r->arg >= M.browse.nrooms) return "";
+      const int m = M.browse.room[r->arg].machines;
+      if (m >= 4) snprintf(buf, sizeof buf, "%s's room is full (4 machines).", M.browse.room[r->arg].name);
+      else
+        snprintf(buf, sizeof buf, "Join %s's room (code %s, %d of 4 machines). You wait in the room until the host starts. Any game in progress will be lost.",
+                 M.browse.room[r->arg].name, M.browse.room[r->arg].code, m);
+      return buf;
+    }
+    case R_ROOM_STATUS:
+      return M.browse.state == NET_BROWSE_NO_ANSWER
+                 ? "The lobby may be down or too old for the room browser. Room codes may still work."
+                 : "Rooms hosted with Public Room on show up here; the list updates by itself. Or host one yourself.";
   }
   return "";
 }
@@ -430,7 +481,8 @@ static void choice_value(const Row* r, char* out, size_t n, int* index, int* cou
 
 static int* toggle_ptr(const Row* r) {
   return r->id == R_VSYNC ? &g_settings.vsync : r->id == R_MUTE_BG ? &g_settings.mute_unfocused
-         : r->id == R_FREE_PLAY ? &g_settings.free_play : r->id == R_SKIP_BOOT ? &g_settings.skip_boot_screen : r->id == R_NET_INFO ? &g_settings.net_show_info : NULL;
+         : r->id == R_FREE_PLAY ? &g_settings.free_play : r->id == R_SKIP_BOOT ? &g_settings.skip_boot_screen : r->id == R_NET_INFO ? &g_settings.net_show_info
+         : r->id == R_NET_PUBLIC ? &g_settings.net_public : NULL;
 }
 
 static int slider_value(const Row* r, int* lo, int* hi, int* step) {
@@ -712,8 +764,26 @@ static void edit_key(const SDL_KeyboardEvent* k) {
   M.edit_t0 = M.now;
 }
 
+/* Restart joining the room in net_address (a room code or an address). */
+static void join_room(void) {
+  if (!g_settings.net_name[0]) snprintf(g_settings.net_name, sizeof g_settings.net_name, "Player");
+  netplay_browse_stop();
+  settings_save();
+  M.host->online(MENU_ONLINE_JOIN);
+}
+
 static void activate(const Row* r) {
   switch (r->kind) {
+    case K_ROOM: {
+      if (r->arg >= M.browse.nrooms) break;
+      if (M.browse.room[r->arg].machines >= 4) { toast("That room is full"); break; }
+      snprintf(g_settings.net_address, sizeof g_settings.net_address, "%s", M.browse.room[r->arg].code);
+      join_room();
+      break;
+    }
+    case K_INFO:
+      if (r->id == R_ROOM_STATUS) netplay_browse_refresh();
+      break;
     case K_CHOICE: change(r, 1, 1); break;
     case K_TOGGLE: change(r, 1, 1); break;
     case K_BIND:
@@ -731,6 +801,13 @@ static void activate(const Row* r) {
         g_settings.deadzone = 20;
         M.dirty = 1;
         toast("Controls reset to defaults");
+      }
+      if (r->id == R_NET_BROWSE && browse_available()) {
+        M.browsing = 1;
+        M.browse_from_row = M.row_sel;
+        M.row_sel = 0;
+        memset(&M.browse, 0, sizeof M.browse);
+        netplay_browse(settings_lobby(), M.host->online_build(), &M.browse);
       }
       if ((r->id == R_NET_HOST || r->id == R_NET_JOIN || r->id == R_NET_LEAVE) && M.host->online) {
         char code[NETPLAY_CODE_LEN + 1];
@@ -762,7 +839,7 @@ static void close_menu(void) {
 }
 
 static void open_page(int page, int dir) {
-  if (page != M.page) { M.row_sel = 0; M.slide = (float)dir; }
+  if (page != M.page) { browse_close(); M.row_sel = 0; M.slide = (float)dir; }
   M.page = page;
   M.root_sel = ROOT_FIRST_PAGE + page;
 }
@@ -814,7 +891,10 @@ static void nav(int n) {
     case NAV_LEFT: change(r, -1, 0); break;
     case NAV_RIGHT: change(r, 1, 0); break;
     case NAV_ACCEPT: activate(r); break;
-    case NAV_BACK: M.in_page = 0; break;
+    case NAV_BACK:
+      if (M.browsing) browse_close();
+      else M.in_page = 0;
+      break;
     case NAV_PREV_TAB: open_page((M.page + PAGE_COUNT - 1) % PAGE_COUNT, -1); break;
     case NAV_NEXT_TAB: open_page((M.page + 1) % PAGE_COUNT, 1); break;
     default: break;
@@ -1325,12 +1405,27 @@ static void draw_info(const Row* r, float xr, float cy, float alpha) {
   draw_label(24, C_TEXT, alpha, xr, cy, UI_ALIGN_RIGHT, v);
 }
 
+/* A room in the browser: its machines as four pips, then its code. */
+static void draw_room(const Row* r, int sel, float xr, float cy, float alpha) {
+  if (r->arg >= M.browse.nrooms) return;
+  const int m = M.browse.room[r->arg].machines;
+  const float cw = draw_text(UI_FONT_BODY, 22, ui_alpha(sel ? C_GOLD : C_DIM, alpha), xr, cy, UI_ALIGN_RIGHT, M.browse.room[r->arg].code);
+  const float pw = 12, ph = 20, gap = 5, x0 = xr - cw - 28 - (4 * pw + 3 * gap);
+  for (int k = 0; k < 4; ++k) {
+    const uint32_t hi = k < m ? 0xFFFFE070u : 0x30FFFFFFu, lo = k < m ? 0xFFE0A010u : 0x18FFFFFFu;
+    UiBox b = {ui_alpha(hi, alpha), ui_alpha(lo, alpha), ui_alpha(k < m ? 0xFF2A1400u : 0x70FFFFFFu, alpha), S(3), S(1.2f), 0.2f, 0, 0};
+    ui_box(X(x0 + k * (pw + gap)), Y(cy - ph * 0.5f), S(pw), S(ph), &b);
+  }
+  if (m >= 4) draw_label(20, C_RED_HI, alpha, x0 - 14, cy, UI_ALIGN_RIGHT, "FULL");
+}
+
 static const char* action_prompt(const Row* r) {
   switch (r->id) {
     case R_RESTART: return "PRESS TO RESTART";
     case R_NET_HOST: return "PRESS TO CREATE";
     case R_NET_JOIN: return "PRESS TO JOIN";
     case R_NET_LEAVE: return "PRESS TO LEAVE";
+    case R_NET_BROWSE: return "PRESS TO BROWSE";
     default: return "PRESS TO RESET";
   }
 }
@@ -1378,7 +1473,12 @@ static void draw_panel(float slide) {
   { /* the left list already names the pages, so the header just titles the open one */
     UiText t = text_style(UI_FONT_DISPLAY, 27, ui_alpha(C_WHITE, a));
     t.style = UI_TEXT_GOLD; t.outline = S(1.5f); t.outline_col = ui_alpha(0xFF2A1400u, a);
-    ui_text(&t, X(px + 44), Y(tab_y), UI_ALIGN_LEFT, k_page_names[M.page]);
+    ui_text(&t, X(px + 44), Y(tab_y), UI_ALIGN_LEFT, M.browsing ? "PUBLIC ROOMS" : k_page_names[M.page]);
+    if (M.browsing && M.browse.nrooms) {
+      char c[48];
+      snprintf(c, sizeof c, "%d room%s", M.browse.total, M.browse.total == 1 ? "" : "s");
+      draw_text(UI_FONT_BODY, 20, ui_alpha(C_DIM, a), px + pw - 40, tab_y, UI_ALIGN_RIGHT, c);
+    }
   }
 #endif
   ui_fill_h(X(px + 20), Y(py + 66), S(pw * 0.5f - 20), S(1.5f), ui_alpha(0x00FFFFFFu, a), ui_alpha(0x50FFFFFFu, a));
@@ -1417,6 +1517,7 @@ static void draw_panel(float slide) {
       case K_BIND: draw_binding(r, sel, xr + cx_off, cy, ra); break;
       case K_TEXT: draw_textfield(r, sel, xl + cx_off, xr + cx_off, cy, ra, i); break;
       case K_INFO: draw_info(r, xr + cx_off, cy, ra); break;
+      case K_ROOM: draw_room(r, sel, xr + cx_off, cy, ra); break;
       case K_ACTION:
         if (sel) draw_label(22, C_GOLD, ra, xr + cx_off, cy, UI_ALIGN_RIGHT, action_prompt(r));
         else if (r->id == R_RESTART) draw_label(22, C_GOLD, ra, xr + cx_off, cy, UI_ALIGN_RIGHT, "RESTART REQUIRED");
@@ -1469,6 +1570,8 @@ static void draw_hints(void) {
     if (r.kind == K_BIND) h[n++] = (Hint){NAV_ACCEPT, "Rebind"};
     else if (r.kind == K_TEXT) h[n++] = (Hint){NAV_ACCEPT, "Edit"};
     else if (r.kind == K_ACTION) h[n++] = (Hint){NAV_ACCEPT, "Select"};
+    else if (r.kind == K_ROOM) h[n++] = (Hint){NAV_ACCEPT, "Join"};
+    else if (r.id == R_ROOM_STATUS) h[n++] = (Hint){NAV_ACCEPT, "Refresh"};
     h[n++] = (Hint){NAV_BACK, "Back"};
   }
   const float a = M.fade, cy = 672, gh = 30;
@@ -1963,6 +2066,8 @@ int menu_run(const MenuHost* host) {
     const float dt = (float)(M.now - last);
     last = M.now;
     poll_held();
+    if (M.browsing && (M.page != PAGE_ONLINE || online_now() || !browse_available())) browse_close();
+    if (M.browsing) netplay_browse(settings_lobby(), host->online_build(), &M.browse);
     if (host->idle) host->idle(1);
     if (M.capturing && M.now - M.capture_t0 > 8.0) M.capturing = 0;
 
@@ -1993,6 +2098,7 @@ int menu_run(const MenuHost* host) {
     }
   }
   edit_end(1);
+  browse_close();
   if (M.dirty) settings_save();
   if (host->idle) host->idle(0);
   input_hold_until_released();
