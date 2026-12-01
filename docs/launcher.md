@@ -198,7 +198,9 @@ the MinGW SDL3) and `NBAShowtime-Recomp-<tag>-Linux-x64.tar.gz` (clang on Ubuntu
 2.35 or newer, with SDL3 built from source) and `NBAShowtime-Recomp-<tag>-macOS-arm64.zip`
 (Apple clang on macOS 15, for macOS 11 or newer, SDL3 built from source, ad-hoc signed and not
 notarized), checks the folders, and publishes them as one
-release with `packaging/release-notes.md` as its text. Run it by hand from the Actions tab to
+release. Every release needs notes: write `packaging/release-notes/<tag>.md` (what's new) and
+commit it before tagging, or the workflow stops before building. The release text is that file
+followed by `packaging/release-notes/common.md` (how to install). Run it by hand from the Actions tab to
 build without publishing, to add files to an existing tag's release, or to mark a new one as a
 pre-release (a RecompLauncher beta).
 

@@ -1,5 +1,7 @@
 # Builds the Windows, Linux and macOS releases and publishes them as one GitHub release.
-# Push a tag like v0.2.0 to build and publish it. Run it by hand (Actions, Release, Run workflow)
+# Push a tag like v0.2.0 to build and publish it. A new release needs its notes first:
+# packaging/release-notes/<tag>.md (what's new) in the tagged commit, or nothing is built; the
+# release text is that file followed by packaging/release-notes/common.md (how to install). Run it by hand (Actions, Release, Run workflow)
 # to build without publishing, or give an existing tag to build that tag and attach the files to
 # its release (creating the release if there is none).
 name: Release
@@ -30,7 +32,29 @@ env:
   ZIG_VERSION: 0.17.1
 
 jobs:
+  # A release must say what changed: refuse before spending time on the builds.
+  notes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Check the release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ github.ref_type == 'tag' || inputs.tag != '' }}
+        run: |
+          f="packaging/release-notes/$TAG.md"
+          if [ "$PUBLISH" != "true" ]; then echo "build only: no release, no notes needed"; exit 0; fi
+          if gh release view "$TAG" > /dev/null 2>&1; then echo "$TAG is already released: only adding files"; exit 0; fi
+          if ! grep -q '[^[:space:]]' "$f" 2>/dev/null; then
+            echo "::error file=$f::No release notes for $TAG. Write $f (what's new in this release), commit it, and tag that commit."
+            exit 1
+          fi
+          cat "$f"
+
   windows:
+    needs: notes
     runs-on: windows-latest
     defaults:
       run:
@@ -90,6 +114,7 @@ jobs:
           path: dist/${{ env.PACKAGE }}.zip
 
   linux:
+    needs: notes
     # The oldest supported Ubuntu, so the release runs on any glibc from 2.35 on (SteamOS too).
     runs-on: ubuntu-22.04
     steps:
@@ -167,6 +192,7 @@ jobs:
           path: dist/${{ env.PACKAGE }}.tar.gz
 
   macos:
+    needs: notes
     # Apple Silicon. The programs are ad-hoc signed (not notarized), so players clear the
     # quarantine flag once after unpacking (README, Playing on macOS).
     runs-on: macos-15
@@ -267,6 +293,8 @@ jobs:
           else
             flags=()
             [ "${{ inputs.prerelease }}" = "true" ] && flags+=(--prerelease)
+            # what's new (checked by the notes job), then how to install
+            { cat "packaging/release-notes/$TAG.md"; echo; cat packaging/release-notes/common.md; } > notes.md
             gh release create "$TAG" files/* --verify-tag --title "NBA Showtime Recomp $TAG" \
-              --notes-file packaging/release-notes.md "${flags[@]}"
+              --notes-file notes.md "${flags[@]}"
           fi
