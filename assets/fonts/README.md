@@ -10,3 +10,9 @@ Rebuild it with `tools/font/make_menu_font.py` (needs Pillow and numpy):
 python3 tools/font/make_menu_font.py assets/fonts/menu_font.bin \
   NotoSans-CondensedBlackItalic.ttf NotoSans-CondensedSemiBold.ttf
 ```
+
+## Launcher fonts
+
+`NotoSans-Medium.ttf` (text) and `NotoSans-CondensedBlackItalic.ttf` (titles and the main
+buttons) are embedded in `nbalauncher` and drawn by Dear ImGui (`launcher/src/main.cpp`). They are
+the unmodified Noto Sans files, under the same licence.

@@ -22,14 +22,17 @@ target_link_libraries(launcher_imgui PUBLIC SDL3::SDL3)
 # Boot data that is not in the ROM: the snapshot recipe and the CPU / chip register state at the
 # game's entry point, and the recipe for the operator menu program DIAG.EXE (assets/boot, see
 # tools/recipe/make_recipe.py).
+# Also the window's fonts (assets/fonts): Noto Sans, the in-game menu's typeface.
 set(BOOT ${CMAKE_SOURCE_DIR}/assets/boot)
-set(EMBED_FILES "entry_recipe=${BOOT}/entry_recipe.bin|entry_regs=${BOOT}/entry_regs.json|entry_nile=${BOOT}/entry_nile.bin|entry_sio=${BOOT}/entry_sio.bin|diag_recipe=${BOOT}/diag_recipe.bin")
+set(FONTS ${CMAKE_SOURCE_DIR}/assets/fonts)
+set(EMBED_FILES "entry_recipe=${BOOT}/entry_recipe.bin|entry_regs=${BOOT}/entry_regs.json|entry_nile=${BOOT}/entry_nile.bin|entry_sio=${BOOT}/entry_sio.bin|diag_recipe=${BOOT}/diag_recipe.bin|font_body=${FONTS}/NotoSans-Medium.ttf|font_display=${FONTS}/NotoSans-CondensedBlackItalic.ttf")
 add_custom_command(
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/boot_assets.c
   COMMAND ${CMAKE_COMMAND} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/boot_assets.c "-DFILES=${EMBED_FILES}"
           -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
   DEPENDS ${CMAKE_SOURCE_DIR}/cmake/embed.cmake ${BOOT}/entry_recipe.bin ${BOOT}/entry_regs.json
           ${BOOT}/entry_nile.bin ${BOOT}/entry_sio.bin ${BOOT}/diag_recipe.bin
+          ${FONTS}/NotoSans-Medium.ttf ${FONTS}/NotoSans-CondensedBlackItalic.ttf
   VERBATIM)
 
 add_executable(nbalauncher src/main.cpp src/builder.cpp src/romset.cpp src/util.cpp

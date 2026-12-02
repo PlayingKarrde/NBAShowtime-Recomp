@@ -117,8 +117,9 @@ build takes about 16 s on a 24-thread Linux machine.
 
 ## Using it
 Window: choose the ROM set (a file, a folder, or drag and drop), the install folder, then
-**Build**. **Play** starts the game when the build finishes. A packaged release builds into its
-own folder by default; a launcher run from a build tree defaults to `~/Games/NBA Showtime`.
+**Build**. **Play** starts the game when the build finishes. The window can also be driven with
+the keyboard or a gamepad (the file choosers are the system's own). A packaged release builds
+into its own folder by default; a launcher run from a build tree defaults to `~/Games/NBA Showtime`.
 
 The ROM set players should have is **one zip** holding MAME's `nbashowt.zip` (the BIOS and sound
 ROM, read from inside it) and `nbashowt/nbashowt.chd` (streamed straight out of the zip, so it is
@@ -148,7 +149,9 @@ cmake --build build-clang                       # nbashowtime, nbagame.so (if ge
 ./build-clang/launcher/nbalauncher
 ```
 The launcher needs SDL3 development files. CMake fetches Dear ImGui (v1.92.9b) into the build
-tree. Run from a build tree, the launcher installs the engine built there and compiles the
+tree. The window's look (colours, the two Noto Sans fonts from `assets/fonts`, embedded in the
+executable) is set up in `apply_theme` in `launcher/src/main.cpp`. Run from a build tree, the
+launcher installs the engine built there and compiles the
 library from `runtime/include` and `runtime/module`. A build tree configured with
 `RECOMP_TRACE_CALLS=ON` links the game into the executable statically, so it has no engine to
 offer the launcher. The launcher finds Zig in `toolchain/zig/` (gitignored: unpack a release
