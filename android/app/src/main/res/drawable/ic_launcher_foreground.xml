@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The app icon's foreground: a basketball, inside the adaptive icon's safe zone (the middle
+     66 of 108). Drawn for this project. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- shadow on the floor -->
+    <path android:pathData="M30,58a26,26 0 1,0 52,0a26,26 0 1,0 -52,0" android:fillColor="#40000000" />
+    <group android:pivotX="54" android:pivotY="54" android:rotation="-24">
+        <path android:pathData="M28,54a26,26 0 1,0 52,0a26,26 0 1,0 -52,0"
+            android:strokeColor="#FF1B0E05" android:strokeWidth="2">
+            <aapt:attr name="android:fillColor">
+                <gradient android:type="radial" android:centerX="46" android:centerY="42" android:gradientRadius="40">
+                    <item android:offset="0" android:color="#FFFFA34D" />
+                    <item android:offset="0.5" android:color="#FFEE6A1A" />
+                    <item android:offset="1" android:color="#FFB23C08" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <!-- seams -->
+        <path android:pathData="M54,28V80 M28,54H80 M35.6,35.6Q51,54 35.6,72.4 M72.4,35.6Q57,54 72.4,72.4"
+            android:strokeColor="#FF1B0E05" android:strokeWidth="2" android:strokeLineCap="round" />
+    </group>
+</vector>

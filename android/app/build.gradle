@@ -6,7 +6,7 @@
 // game's C code only exists on the machine that generated it from the ROM, and this way any
 // CMake on the PATH will do.
 //
-//   gradlew assembleDebug -Pnba.generated=<folder with the recompiled C code>
+//   gradlew assembleRelease -Pnba.generated=<folder with the recompiled C code>
 //
 // Options (-P on the command line, or in ~/.gradle/gradle.properties):
 //   nba.generated   the launcher's <build folder>/.build/generated (nbalauncher --keep-build);
@@ -14,6 +14,10 @@
 //   nba.abis        ABIs to build, comma separated: arm64-v8a (default), x86_64 (emulators)
 //   nba.ndkVersion  NDK to use; default: the newest one installed in the SDK
 //   nba.sdl3        an unpacked SDL3 source tree; default: downloaded into build/deps
+//   nba.engineOnly  true: leave the game library out (a build check: the APK cannot start a game)
+//   nba.keystore, nba.keystorePassword, nba.keyAlias, nba.keyPassword
+//                   the key that signs the release build; default: android/nbashowtime.keystore,
+//                   made on the first release build (see "signing" below)
 plugins {
     id 'com.android.application'
 }
@@ -25,6 +29,7 @@ def generatedDir = file(findProperty('nba.generated') ?: new File(repoRoot, 'gen
 def depsDir = layout.buildDirectory.dir('deps').get().asFile
 def sdlDir = findProperty('nba.sdl3') ? file(findProperty('nba.sdl3')) : new File(depsDir, "SDL3-${sdlVersion}")
 def jniLibsDir = layout.buildDirectory.dir('jniLibs').get().asFile
+def engineOnly = (findProperty('nba.engineOnly') ?: 'false').toString().toBoolean()
 def cmakePath = { File f -> f.absolutePath.replace(File.separator, '/') }
 
 // The SDK folder: local.properties (Android Studio writes it), or the usual variables.
@@ -58,6 +63,31 @@ def version = {
     notes ? notes.max { a, b -> a[0] <=> b[0] ?: a[1] <=> b[1] ?: a[2] <=> b[2] } : [0, 0, 0]
 }()
 
+// ---- signing ----
+// The release build is signed with a key of this computer's own: an APK holds code derived from
+// the ROM and is not for sharing, so nobody else needs to trust the key. It is made on the first
+// release build and kept in android/nbashowtime.keystore (not in git); its password is not a
+// secret worth more than the file. Keep the file: Android only installs an update over the app
+// when it is signed with the same key, and uninstalling deletes the app's data folder.
+def ownKeystore = findProperty('nba.keystore') != null
+def keystoreFile = ownKeystore ? file(findProperty('nba.keystore')) : rootProject.file('nbashowtime.keystore')
+def keystorePass = (findProperty('nba.keystorePassword') ?: 'nbashowtime').toString()
+def keyAliasName = (findProperty('nba.keyAlias') ?: 'nbashowtime').toString()
+def keyPass = (findProperty('nba.keyPassword') ?: keystorePass).toString()
+
+def makeKeystore = tasks.register('makeKeystore', Exec) {
+    onlyIf { !keystoreFile.exists() }
+    doFirst {
+        if (ownKeystore) throw new GradleException("nba.keystore=${keystoreFile} does not exist")
+        logger.lifecycle("Making this computer's signing key: ${keystoreFile}")
+    }
+    commandLine new File(System.getProperty('java.home'), 'bin/keytool').absolutePath, '-genkeypair',
+            '-keystore', keystoreFile.absolutePath, '-storepass', keystorePass,
+            '-alias', keyAliasName, '-keypass', keyPass,
+            '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000',
+            '-dname', 'CN=NBA Showtime Recomp (local build)'
+}
+
 android {
     namespace = 'io.github.playingkarrde.nbashowtime'
     compileSdk = 36
@@ -82,11 +112,18 @@ android {
         // Unpacked at install, as SDL expects to find libmain.so in the app's library folder.
         jniLibs { useLegacyPackaging = true }
     }
+    signingConfigs {
+        release {
+            storeFile = keystoreFile
+            storePassword = keystorePass
+            keyAlias = keyAliasName
+            keyPassword = keyPass
+        }
+    }
     buildTypes {
         release {
-            minifyEnabled = false
-            // Not for a store: signed with the debug key so that it installs as built.
-            signingConfig = signingConfigs.debug
+            minifyEnabled = false // nothing to shrink: SDL's Java is reached from native code
+            signingConfig = signingConfigs.release
         }
     }
     lint { abortOnError = false }
@@ -119,7 +156,7 @@ def nativeTasks = abis.collect { abi ->
     def configure = tasks.register("configureNative_${abi}", Exec) {
         dependsOn fetchSdl
         doFirst {
-            if (!(generatedDir.listFiles() ?: [] as File[]).any { it.name.endsWith('.c') })
+            if (!engineOnly && !(generatedDir.listFiles() ?: [] as File[]).any { it.name.endsWith('.c') })
                 throw new GradleException("No recompiled game code in ${generatedDir}.\n" +
                         "Build the game with the launcher on this computer first (nbalauncher --rom ... --out DIR --keep-build)\n" +
                         "and pass -Pnba.generated=DIR/.build/generated. See docs/android.md.")
@@ -128,13 +165,23 @@ def nativeTasks = abis.collect { abi ->
                 "-DCMAKE_TOOLCHAIN_FILE=${cmakePath(new File(ndkDir, 'build/cmake/android.toolchain.cmake'))}",
                 "-DANDROID_ABI=${abi}", '-DANDROID_PLATFORM=android-24', '-DCMAKE_BUILD_TYPE=Release',
                 "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=${cmakePath(outDir)}",
-                "-DNBA_GENERATED_DIR=${cmakePath(generatedDir)}",
+                "-DNBA_GENERATED_DIR=${cmakePath(engineOnly ? new File(buildDir, 'no-game') : generatedDir)}",
                 "-DFETCHCONTENT_SOURCE_DIR_SDL3=${cmakePath(sdlDir)}"
     }
     tasks.register("buildNative_${abi}", Exec) {
         dependsOn configure
-        commandLine 'cmake', '--build', cmakePath(buildDir), '--target', 'nbashowtime', 'nbagame'
+        commandLine(['cmake', '--build', cmakePath(buildDir), '--target', 'nbashowtime'] + (engineOnly ? [] : ['nbagame']))
     }
 }
 
-tasks.named('preBuild') { dependsOn fetchSdl, nativeTasks }
+// Libraries left by an earlier build with other options must not get into this APK.
+def pruneJniLibs = tasks.register('pruneJniLibs') {
+    mustRunAfter nativeTasks
+    doLast {
+        (jniLibsDir.listFiles() ?: [] as File[]).findAll { !(it.name in abis) }.each { project.delete(it) }
+        if (engineOnly) abis.each { project.delete(new File(jniLibsDir, "${it}/libnbagame.so")) }
+    }
+}
+
+tasks.named('preBuild') { dependsOn fetchSdl, nativeTasks, pruneJniLibs }
+tasks.matching { it.name in ['validateSigningRelease', 'packageRelease'] }.configureEach { dependsOn makeKeystore }

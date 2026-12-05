@@ -30,9 +30,9 @@ and boot data are not in the APK; they are copied to the device once.
    and the game library with the NDK):
 
        cd android
-       ./gradlew assembleDebug -Pnba.generated=../build-android/game/.build/generated
+       ./gradlew assembleRelease -Pnba.generated=../build-android/game/.build/generated
 
-   The APK is `android/app/build/outputs/apk/debug/app-debug.apk`. Options (`-Pname=value`):
+   The APK is `android/app/build/outputs/apk/release/app-release.apk`. Options (`-Pname=value`):
 
    | option | meaning |
    |---|---|
@@ -40,11 +40,19 @@ and boot data are not in the APK; they are copied to the device once.
    | `nba.abis` | ABIs to build, comma separated: `arm64-v8a` (default), `x86_64` (emulators) |
    | `nba.ndkVersion` | the NDK to use (default: the newest installed) |
    | `nba.sdl3` | an unpacked SDL3 source tree to use instead of downloading one |
+   | `nba.keystore`, `nba.keystorePassword`, `nba.keyAlias`, `nba.keyPassword` | a signing key of your own (see below) |
+   | `nba.engineOnly` | `true` leaves the game library out: a build check, not a playable APK |
+
+   The release build is signed with a key made for your computer on the first build,
+   `android/nbashowtime.keystore` (not in git). **Keep that file:** Android installs an update
+   over the app only if it is signed with the same key, and uninstalling the app deletes its
+   folder, data and saves included. `assembleDebug` also works (a debuggable app, signed with the
+   Android SDK's debug key).
 
 3. Install it, start it once (it makes its folder and says the data is missing), then copy the
    launcher build's `data/` folder to the device:
 
-       adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+       adb install -r android/app/build/outputs/apk/release/app-release.apk
        adb shell am start -n io.github.playingkarrde.nbashowtime/.NBAShowtimeActivity
        adb push build-android/game/data /sdcard/Android/data/io.github.playingkarrde.nbashowtime/files/
 
@@ -91,6 +99,9 @@ Engine options can be passed for testing:
   app's folder on shared storage instead of the executable's folder.
 - **Lifecycle:** the saves are also written when the app leaves the screen, since Android may end
   it there without notice.
+- **App:** it is declared as a game (`isGame`, `appCategory="game"` in the manifest), which is
+  what launchers and game modes go by. The icon is a vector drawing made for this project
+  (`android/app/src/main/res/drawable/ic_launcher_*.xml`).
 - **Build:** `android/app/build.gradle` runs CMake on the repository's `CMakeLists.txt` once per
   ABI with the NDK's toolchain file (`ANDROID` there skips the recompiler, the launcher and the
   lobby server) and packages the result with SDL's Java sources.
@@ -117,19 +128,24 @@ Checked on a device (AYN Thor, Android 13, arm64):
 - It installs, boots and plays, 3D matches included, at full speed (`--perf` reports 1.00x) with
   sound. This also covers the arm64 fiber switch.
 - The device's built-in gamepad is seen (it hides the on-screen controls); its buttons were not
-  checked one by one.
+  checked one by one. Its Back button opens the menu.
+- The status and navigation bars are hidden (`NBAShowtimeActivity.hideSystemBars`; with SDL's own
+  request they stayed up there and covered the top and bottom of the picture).
+- The release build, signed with a local key, installs and runs there and on the emulator; the
+  icon shows in the emulator's launcher.
+
+GitHub builds the app without the game library on every push and pull request
+(`.github/workflows/android.yml`), so the port keeps compiling. No APK is published: one that
+plays needs the game library, built from your ROM.
 
 Not checked yet:
 
 - Other devices, slower ones in particular. On the emulator the 3D scenes run at well under half
   speed; the time goes to the emulator's OpenGL translation, not to the game.
 - How the on-screen controls feel under real thumbs (they were driven with `adb shell input`).
-- The Thor's physical Back button opening the menu (checked with `adb shell input keyevent 4`,
-  which does not come from the gamepad device).
-- Whether the gesture bar at the bottom edge of the Thor's screen goes away: the status and
-  navigation bars are hidden (`NBAShowtimeActivity.hideSystemBars`; with SDL's own request they
-  stayed up there and covered the top and bottom of the picture), but screenshots still show the
-  bar's line.
+- Whether launchers file the app under games: the manifest says so, but no launcher's game list
+  was looked at.
+- Android 7 (the icon there is a plain square of the same drawing) and Android TV.
 
 Known limits:
 
@@ -137,4 +153,3 @@ Known limits:
 - Online play does not work: the Online page is there and the app has the network permission, but
   hosting or joining restarts the engine, which on Android closes the app instead.
 - The launcher is not part of the app: the game is built on a computer, per APK.
-- No app icon.
