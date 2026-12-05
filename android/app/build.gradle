@@ -164,6 +164,9 @@ def nativeTasks = abis.collect { abi ->
         commandLine 'cmake', '-S', cmakePath(repoRoot), '-B', cmakePath(buildDir), '-G', 'Ninja',
                 "-DCMAKE_TOOLCHAIN_FILE=${cmakePath(new File(ndkDir, 'build/cmake/android.toolchain.cmake'))}",
                 "-DANDROID_ABI=${abi}", '-DANDROID_PLATFORM=android-24', '-DCMAKE_BUILD_TYPE=Release',
+                // No C++ modules here: a new CMake otherwise scans SDL's C++ files for them and sets up
+                // "import std" from the computer's own C++ library, which the NDK cannot compile.
+                '-DCMAKE_CXX_SCAN_FOR_MODULES=OFF', '-DCMAKE_CXX_MODULE_STD=OFF',
                 "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=${cmakePath(outDir)}",
                 "-DNBA_GENERATED_DIR=${cmakePath(engineOnly ? new File(buildDir, 'no-game') : generatedDir)}",
                 "-DFETCHCONTENT_SOURCE_DIR_SDL3=${cmakePath(sdlDir)}"
