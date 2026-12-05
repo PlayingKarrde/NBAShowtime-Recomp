@@ -236,6 +236,7 @@ void recomp_mmio_write(RecompContext* ctx, uint32_t vaddr, uint32_t value, int s
     nile_write(p, value, size);
   } else if (ioasic_handles(p)) {
     vegas_advance(IOASIC_COST - MMIO_COST);
+    vegas_advance(ioasic_write_wait(p, value));
     ioasic_write(p, value, size);
   } else if (sio_handles(p)) {
     sio_write(p, value, size);

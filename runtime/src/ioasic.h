@@ -16,6 +16,8 @@ void ioasic_init(void);
 int ioasic_handles(uint32_t phys);
 uint32_t ioasic_read(uint32_t phys, int size);
 void ioasic_write(uint32_t phys, uint32_t value, int size);
+/* Count units the bus holds this write off for (the sound board, see dcs2_flush_wait). */
+uint64_t ioasic_write_wait(uint32_t phys, uint32_t value);
 
 /* Host side: set an input port word (bits are active low, 0 = pressed / switch on). */
 void ioasic_set_input(int port, uint16_t value);
