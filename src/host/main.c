@@ -1330,10 +1330,11 @@ int main(int argc, char** argv) {
       snprintf(data_ram, sizeof data_ram, "%sdata/entry_ram.bin", base);
 #ifdef __ANDROID__
       if (!file_exists(data_ram)) {
-        /* nowhere else to look: say where the files go (see docs/android.md) */
+        /* Nowhere else to look. The app's icon starts the setup screen, which builds them and only
+           then starts the game: this is reached when the game is started some other way. */
         char why[1500];
-        snprintf(why, sizeof why, "The game files are missing.\n\nBuild them on a computer with the launcher (Build for: "
-                 "Android) and copy what it makes, the nbagame .so file and the data folder, to:\n\n%s", base);
+        snprintf(why, sizeof why, "The game files are missing.\n\nStart the app from its icon: it builds them from your "
+                 "ROM set. (They go in %s)", base);
         fprintf(stderr, "%s\n", why);
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NBA Showtime", why, NULL);
         return EXIT_NO_DATA;

@@ -25,8 +25,9 @@ struct Toolchain {
 };
 Toolchain find_toolchain();
 
-// What the game library is built for. An Android build makes only the library and data/, to
-// copy to the device: the app (engine and SDL3) is installed there from the release's APK.
+// What the game library is built for. An Android build makes only the library and data/: the
+// app (engine and SDL3) is the release's APK. The app runs this same build on the device
+// (android_setup.cpp); the launcher's Android build is for copying the result to a device.
 enum class Target { Native, AndroidArm64, AndroidX64 };
 inline bool is_android(Target t) { return t != Target::Native; }
 const char* android_abi(Target t);  // "arm64-v8a", "x86_64"
@@ -36,6 +37,9 @@ struct BuildOptions {
   Target target = Target::Native;
   fs::path install_dir;
   bool keep_build_files = false;  // keep the generated C and objects (install_dir/.build)
+  // The app's own setup on an Android device sets these; elsewhere they are empty.
+  fs::path work_dir;              // build folder, instead of install_dir/.build
+  fs::path library;               // where the game library goes, instead of install_dir
   int jobs = 0;                   // parallel compiles (0 = one per CPU)
 };
 

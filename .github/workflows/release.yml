@@ -286,6 +286,13 @@ jobs:
       - name: Install Ninja
         run: sudo apt-get install -y --no-install-recommends ninja-build
 
+      # The compiler the app builds the game with on the device (arm64; the x86_64 half of the
+      # APK, for emulators, has none).
+      - name: Download Zig for Android
+        run: |
+          mkdir -p toolchain/zig-android && cd toolchain/zig-android
+          curl -fsSL "https://ziglang.org/download/$ZIG_VERSION/zig-aarch64-linux-$ZIG_VERSION.tar.xz" | tar -xJ
+
       - name: Build the app
         working-directory: android
         env:
@@ -307,8 +314,11 @@ jobs:
           apk=android/app/build/outputs/apk/release/app-release.apk
           unzip -l "$apk" > apk.txt
           for abi in arm64-v8a x86_64; do
-            grep -q "lib/$abi/libmain.so" apk.txt && grep -q "lib/$abi/libSDL3.so" apk.txt || { echo "missing libraries for $abi"; exit 1; }
+            for lib in libmain.so libSDL3.so libnbasetup.so; do
+              grep -q "lib/$abi/$lib" apk.txt || { echo "missing $lib for $abi"; exit 1; }
+            done
           done
+          grep -q 'lib/arm64-v8a/libzig.so' apk.txt && grep -q 'assets/zig-lib.zip' apk.txt || { echo "no compiler in the APK"; exit 1; }
           if grep -q 'libnbagame' apk.txt; then echo "a game library in the release"; exit 1; fi
           mkdir -p dist && cp "$apk" "dist/NBAShowtime-Recomp-$TAG-Android.apk"
 

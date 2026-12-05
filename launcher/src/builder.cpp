@@ -5,7 +5,9 @@
 #include <ctime>
 #include <thread>
 
+#ifndef __ANDROID__
 #include <SDL3/SDL.h>
+#endif
 #include <libchdr/chd.h>
 
 #include "miniz.h"
@@ -69,6 +71,7 @@ void BuildState::set_progress(float p) {
 }
 
 /* ---- toolchain discovery ---- */
+#ifndef __ANDROID__  // the app's setup fills in its own (android_setup.cpp)
 Toolchain find_toolchain() {
   Toolchain tc;
   const fs::path base = launcher_dir();
@@ -119,6 +122,7 @@ Toolchain find_toolchain() {
   }
   return tc;
 }
+#endif
 
 /* ---- boot snapshot ---- */
 namespace {
@@ -234,7 +238,7 @@ bool run_build(const BuildOptions& opt, const Toolchain& tc, BuildState& st) {
   std::error_code ec;
   const fs::path inst = opt.install_dir;
   const fs::path data = inst / "data";
-  const fs::path work = inst / ".build";
+  const fs::path work = opt.work_dir.empty() ? inst / ".build" : opt.work_dir;
   fs::create_directories(data, ec);
   if (ec) return fail("cannot create " + u8(data) + ": " + ec.message());
   fs::remove_all(work, ec);
@@ -347,8 +351,11 @@ bool run_build(const BuildOptions& opt, const Toolchain& tc, BuildState& st) {
 
   // 5) Link the library and install the engine next to it.
   st.set_step("Linking", 0.93f);
-  const fs::path lib = android ? android_game_library(inst, opt.target) : game_library(inst);
-  std::vector<std::string> link = {u8(tc.zig), "cc", "-shared", "-o", u8(lib)};
+  const fs::path lib = !opt.library.empty() ? opt.library
+                       : android ? android_game_library(inst, opt.target) : game_library(inst);
+  // Linked under another name and renamed, so a library there is never half written.
+  const fs::path lib_tmp = lib.parent_path() / ("new-" + u8(lib.filename()));
+  std::vector<std::string> link = {u8(tc.zig), "cc", "-shared", "-o", u8(opt.library.empty() ? lib : lib_tmp)};
   for (const auto& j : jobs) link.push_back(u8(j.obj));
   if (android) {
     // No C library, but Zig's compiler-rt: the compiler calls memcpy for struct copies on some
@@ -371,9 +378,14 @@ bool run_build(const BuildOptions& opt, const Toolchain& tc, BuildState& st) {
     // The engine is the app on the device. data/build.txt and the built-* marker describe a
     // build for this computer, which may be in the same folder: leave them alone.
     if (!opt.keep_build_files) fs::remove_all(work, ec);
+    if (!opt.library.empty()) {
+      fs::rename(lib_tmp, lib, ec);
+      if (ec) return fail("cannot write " + u8(lib) + ": " + ec.message());
+    }
     st.set_step("Done", 1.0f);
     st.add_log("Built " + u8(lib));
-    st.add_log("Install the NBA Showtime APK on the device and start it once. Then copy " + u8(lib.filename()) +
+    if (opt.library.empty())
+      st.add_log("Install the NBA Showtime APK on the device and start it once. Then copy " + u8(lib.filename()) +
                " and the data folder from " + u8(inst) + " to Android/data/io.github.playingkarrde.nbashowtime/files/ on the device.");
     return true;
   }

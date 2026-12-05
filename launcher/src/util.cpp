@@ -1,6 +1,16 @@
 #include "util.h"
 
+#include <cerrno>
+#include <cstdlib>
+
+#ifdef __ANDROID__
+// The app's setup (android_setup.cpp) uses this file without SDL.
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#else
 #include <SDL3/SDL.h>
+#endif
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -24,6 +34,19 @@ FILE* open_file(const fs::path& p, const char* mode) {
   std::wstring m(mode, mode + std::char_traits<char>::length(mode));
   return _wfopen(p.c_str(), m.c_str());
 #else
+#ifdef __ANDROID__
+  // "fd:<n>/<name>": a file the user picked in Android's file browser, which hands over an open
+  // descriptor and no path. Every open gets its own stream on a copy, at the start of the file.
+  const std::string s = p.string();
+  if (s.rfind("fd:", 0) == 0) {
+    const int fd = dup(std::atoi(s.c_str() + 3));
+    if (fd < 0) return nullptr;
+    lseek(fd, 0, SEEK_SET);
+    FILE* f = fdopen(fd, mode);
+    if (!f) close(fd);
+    return f;
+  }
+#endif
   return std::fopen(p.c_str(), mode);
 #endif
 }
@@ -47,6 +70,50 @@ bool write_file(const fs::path& p, const void* data, size_t size) {
   return std::fclose(f) == 0 && ok;
 }
 
+#ifdef __ANDROID__
+fs::path launcher_dir() { return {}; }
+
+// fork + exec: the compiler is a program in the app's library folder (the only place an app may
+// run one from).
+bool run_process(const std::vector<std::string>& args, std::string& output, int& exit_code,
+                 const fs::path& working_dir) {
+  output.clear();
+  exit_code = -1;
+  std::vector<char*> argv;
+  for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+  argv.push_back(nullptr);
+  int fds[2];
+  if (argv.size() < 2 || pipe(fds) != 0) { output = "cannot start a process"; return false; }
+  const std::string wd = working_dir.string();
+  const pid_t pid = fork();
+  if (pid < 0) {
+    close(fds[0]), close(fds[1]);
+    output = "cannot start " + args[0];
+    return false;
+  }
+  if (pid == 0) {
+    const int nul = open("/dev/null", O_RDONLY);
+    if (nul >= 0) dup2(nul, 0);
+    dup2(fds[1], 1), dup2(fds[1], 2);
+    for (int fd = 3; fd < 1024; ++fd) close(fd);
+    if (!wd.empty() && chdir(wd.c_str()) != 0) _exit(126);
+    execv(argv[0], argv.data());
+    _exit(127);
+  }
+  close(fds[1]);
+  char buf[4096];
+  ssize_t n;
+  while ((n = read(fds[0], buf, sizeof buf)) > 0) output.append(buf, static_cast<size_t>(n));
+  close(fds[0]);
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+  if (exit_code == 127 && output.empty()) { output = "cannot run " + args[0]; return false; }
+  return true;
+}
+
+bool spawn_detached(const std::vector<std::string>&, const fs::path&) { return false; }
+#else
 fs::path launcher_dir() {
   const char* base = SDL_GetBasePath();
   return base ? from_u8(base) : fs::current_path();
@@ -190,3 +257,4 @@ bool spawn_detached(const std::vector<std::string>& args, const fs::path& workin
   SDL_DestroyProcess(proc);  // keeps running
   return true;
 }
+#endif  // !__ANDROID__

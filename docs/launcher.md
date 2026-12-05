@@ -253,9 +253,10 @@ To check the file, turn on Developer tools in RecompLauncher (Settings, Develope
   built with MSVC-ABI clang can still load a MinGW-ABI DLL.
 - **macOS**: the structure is ready (Zig targets macOS, and the library is `nbagame.dylib`). Still
   needed: building the engine there, and an app bundle layout.
-- **Android**: compiling on the device isn't practical, so the launcher builds the game library
-  for it on the computer: **Build for: Android** in the window, or `--target android`. It makes
-  `nbagame-arm64-v8a.so` and `data/` and installs no engine: the engine is the app, the APK
-  attached to a release, and the player copies the two to the app's folder on the device (see
-  [android.md](android.md)). Tested on Windows, with the result running on a device and on the
-  emulator.
+- **Android**: the app runs this same build on the device, from the ROM zip the player picks,
+  with Zig packaged in the APK (`launcher/src/android_setup.cpp`; see [android.md](android.md)).
+  The launcher on a computer can also make the game files for it: **Build for: Android** in the
+  window, or `--target android`. It makes `nbagame-arm64-v8a.so` and `data/` and installs no
+  engine, and the two are copied to the app's folder on the device. That is for devices the
+  build does not work on, and for emulators. Tested on Windows, with the result running on a
+  device and on the emulator.

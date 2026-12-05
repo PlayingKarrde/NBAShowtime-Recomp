@@ -21,16 +21,15 @@ if(MINGW)
   add_link_options(-static)
 endif()
 
-# Android (see docs/android.md, android/): only the engine and the game library are built for the
-# device, as libmain.so and libnbagame.so for the APK. The recompiler and the launcher run on a
-# computer, where the game's C code is generated from the ROM.
+# Android (see docs/android.md, android/): the engine is built as libmain.so for the APK, and the
+# launcher's build (without its window) as libnbasetup.so, which the app runs on the device to
+# make the game library from the player's ROM.
 if(ANDROID)
   # 16 KB pages (Android 15 and newer devices) need libraries aligned for them.
   add_link_options(-Wl,-z,max-page-size=16384)
   set(NBA_BUILD_LAUNCHER OFF CACHE BOOL "" FORCE)
-else()
-  add_subdirectory(tools/recomp)
 endif()
+add_subdirectory(tools/recomp)
 
 # The online lobby server (room codes, hole punching, relay): standalone, POSIX only.
 if(NOT WIN32 AND NOT ANDROID)
@@ -46,6 +45,26 @@ target_include_directories(chdr_unity PUBLIC ${CHDR_DIR}/include ${CHDR_DIR}/dep
 target_compile_definitions(chdr_unity PUBLIC MINIZ_ARCHIVE_APIS MINIZ_STDIO)
 if(NOT MSVC)
   target_compile_options(chdr_unity PRIVATE -w)
+endif()
+
+if(ANDROID)
+  # The app's setup: launcher/src without the window, the files the game library is compiled
+  # with inside it, and no SDL (launcher/src/android_setup.cpp).
+  set(BOOT ${CMAKE_SOURCE_DIR}/assets/boot)
+  set(SETUP_EMBED "entry_recipe=${BOOT}/entry_recipe.bin|entry_regs=${BOOT}/entry_regs.json|entry_nile=${BOOT}/entry_nile.bin|entry_sio=${BOOT}/entry_sio.bin|diag_recipe=${BOOT}/diag_recipe.bin|recomp_h=${CMAKE_SOURCE_DIR}/runtime/include/recomp.h|recomp_version_h=${CMAKE_SOURCE_DIR}/runtime/include/recomp_version.h|game_module_c=${CMAKE_SOURCE_DIR}/runtime/module/game_module.c")
+  add_custom_command(
+    OUTPUT ${CMAKE_BINARY_DIR}/setup_assets.c
+    COMMAND ${CMAKE_COMMAND} -DOUT=${CMAKE_BINARY_DIR}/setup_assets.c "-DFILES=${SETUP_EMBED}"
+            -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/cmake/embed.cmake ${BOOT}/entry_recipe.bin ${BOOT}/entry_regs.json
+            ${BOOT}/entry_nile.bin ${BOOT}/entry_sio.bin ${BOOT}/diag_recipe.bin
+            ${CMAKE_SOURCE_DIR}/runtime/include/recomp.h ${CMAKE_SOURCE_DIR}/runtime/include/recomp_version.h
+            ${CMAKE_SOURCE_DIR}/runtime/module/game_module.c
+    VERBATIM)
+  add_library(nbasetup SHARED launcher/src/android_setup.cpp launcher/src/builder.cpp launcher/src/romset.cpp
+              launcher/src/util.cpp ${CMAKE_BINARY_DIR}/setup_assets.c)
+  target_include_directories(nbasetup PRIVATE runtime/include)
+  target_link_libraries(nbasetup PRIVATE recomp_gen chdr_unity)
 endif()
 
 find_package(SDL3 CONFIG QUIET)

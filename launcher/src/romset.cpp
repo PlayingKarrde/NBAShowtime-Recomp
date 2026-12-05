@@ -90,10 +90,11 @@ struct Scanner {
 
   void scan_file(const fs::path& p) {
     std::error_code ec;
-    const uint64_t size = fs::file_size(p, ec);
-    if (ec) return;
     const std::string name = u8(p);
-    if (ends_with(name, ".zip")) {
+    const bool picked = name.rfind("fd:", 0) == 0;  // Android: an open descriptor (see open_file), always a zip
+    const uint64_t size = picked ? 0 : fs::file_size(p, ec);
+    if (ec) return;
+    if (picked || ends_with(name, ".zip")) {
       FILE* f = open_file(p, "rb");
       if (!f) return;
       mz_zip_archive zip{};

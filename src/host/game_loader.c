@@ -31,9 +31,20 @@
 #define ANDROID_ABI "unknown"
 #endif
 
-/* The launcher's Android build makes nbagame-<abi>.so, which the player copies to the app's
-   folder on shared storage with data/. Android does not load code from shared storage, so the
-   file is copied into the app's private folder, and loaded from there. Returns 1 when `dst` is
+/* The app's setup screen builds the game library into the app's private folder (libnbagame.so)
+   and leaves a marker file next to it, named after the interface and codegen revision. A library
+   that does not load is not to be offered again: without the marker the app shows the setup. */
+static void forget_built_marker(void) {
+  const char* own = SDL_GetAndroidInternalStoragePath();
+  char path[1200];
+  if (!own) return;
+  snprintf(path, sizeof path, "%s/built-%u.%u.txt", own, (unsigned)RECOMP_GAME_ABI, (unsigned)RECOMP_CODEGEN_REVISION);
+  remove(path);
+}
+
+/* The launcher's Android build (on a computer) makes nbagame-<abi>.so, which can be copied to
+   the app's folder on shared storage instead. Android does not load code from shared storage, so
+   the file is copied into the app's private folder, and loaded from there. Returns 1 when `dst` is
    there to load (an earlier copy stays in use when the player's file is gone or unreadable). */
 static int same_file(const char* a, const char* b) {
   FILE* fa = fopen(a, "rb");
@@ -95,11 +106,10 @@ int game_library_load(const char* path, char* why, size_t n) {
   if (!so) {
     SDL_Log("game library: %s", SDL_GetError()); /* the system's reason, for the log */
 #ifdef __ANDROID__
-    const char* base = host_base_path();
+    forget_built_marker();
     snprintf(why, n,
-             "The game files are missing.\n\nBuild them on a computer with the launcher (Build for: Android) "
-             "and copy what it makes (nbagame-" ANDROID_ABI ".so and the data folder) to:\n\n%s",
-             base ? base : "the app's folder");
+             "The game could not be loaded.\n\nStart the app again: it builds the game from your ROM set. "
+             "(If you copied nbagame-" ANDROID_ABI ".so to the app's folder from a computer, replace or delete it.)");
 #else
     snprintf(why, n, "The game files are missing (%s).\n\nRun the launcher to build them from your ROM.", path);
 #endif
@@ -120,11 +130,14 @@ int game_library_load(const char* path, char* why, size_t n) {
   const RecompGameExports* ex = init(&api);
   if (!ex || ex->abi_version != RECOMP_GAME_ABI || ex->codegen_revision != RECOMP_CODEGEN_REVISION ||
       !ex->func_table) {
+#ifdef __ANDROID__
+    forget_built_marker();
+#endif
     snprintf(why, n,
              "This version of NBA Showtime needs its game files rebuilt.\n\n"
 #ifdef __ANDROID__
-             "Build for Android again with the launcher that came with this version, and copy the new "
-             "nbagame-" ANDROID_ABI ".so to the app's folder. "
+             "Start the app again: it builds the game from your ROM set. (If you copied nbagame-" ANDROID_ABI
+             ".so to the app's folder from a computer, build it again with this version's launcher, or delete it.) "
 #else
              "Run the launcher that came with this version and build into the same folder. "
 #endif
