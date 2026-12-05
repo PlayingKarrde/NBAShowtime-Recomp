@@ -14,7 +14,13 @@
 //   nba.abis        ABIs to build, comma separated: arm64-v8a (default), x86_64 (emulators)
 //   nba.ndkVersion  NDK to use; default: the newest one installed in the SDK
 //   nba.sdl3        an unpacked SDL3 source tree; default: downloaded into build/deps
-//   nba.engineOnly  true: leave the game library out (a build check: the APK cannot start a game)
+//   nba.engineOnly  true: the app alone, as in a release; its game library is the file the
+//                   launcher's Android build makes, copied to the device (docs/android.md)
+//   nba.zig        folder holding Zig for Android as unpacked from ziglang.org
+//                   (zig-aarch64-linux-<version>/, and zig-x86_64-linux-<version>/ for the
+//                   x86_64 ABI); default ../toolchain/zig-android. It goes into the APK, and the
+//                   app builds the game with it on the device. Without it the APK has no
+//                   compiler, and the game files have to be built on a computer.
 //   nba.keystore, nba.keystorePassword, nba.keyAlias, nba.keyPassword
 //                   the key that signs the release build; default: android/nbashowtime.keystore,
 //                   made on the first release build (see "signing" below)
@@ -30,6 +36,15 @@ def depsDir = layout.buildDirectory.dir('deps').get().asFile
 def sdlDir = findProperty('nba.sdl3') ? file(findProperty('nba.sdl3')) : new File(depsDir, "SDL3-${sdlVersion}")
 def jniLibsDir = layout.buildDirectory.dir('jniLibs').get().asFile
 def engineOnly = (findProperty('nba.engineOnly') ?: 'false').toString().toBoolean()
+def setupAssetsDir = layout.buildDirectory.dir('setupAssets').get().asFile
+def zigRoot = file(findProperty('nba.zig') ?: new File(repoRoot, 'toolchain/zig-android'))
+def zigArch = ['arm64-v8a': 'aarch64', 'x86_64': 'x86_64']
+def zigFor = { String abi ->
+    (zigRoot.listFiles() ?: [] as File[]).findAll {
+        it.name.startsWith("zig-${zigArch[abi]}-linux-") && new File(it, 'zig').isFile() && new File(it, 'lib/std').isDirectory()
+    }.sort { it.name }.with { it ? it.last() : null }
+}
+def zigDirs = abis.collectEntries { [(it): zigFor(it)] }.findAll { it.value }
 def cmakePath = { File f -> f.absolutePath.replace(File.separator, '/') }
 
 // The SDK folder: local.properties (Android Studio writes it), or the usual variables.
@@ -103,6 +118,7 @@ android {
     sourceSets.main {
         java.srcDir new File(sdlDir, 'android-project/app/src/main/java')
         jniLibs.srcDirs = [jniLibsDir]
+        assets.srcDirs = [setupAssetsDir]
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
@@ -110,7 +126,11 @@ android {
     }
     packaging {
         // Unpacked at install, as SDL expects to find libmain.so in the app's library folder.
-        jniLibs { useLegacyPackaging = true }
+        // Also what lets the app run Zig: a program can only be started from that folder.
+        jniLibs {
+            useLegacyPackaging = true
+            keepDebugSymbols += ['**/libzig.so'] // a program, not a library: packaged as it is
+        }
     }
     signingConfigs {
         release {
@@ -173,7 +193,7 @@ def nativeTasks = abis.collect { abi ->
     }
     tasks.register("buildNative_${abi}", Exec) {
         dependsOn configure
-        commandLine(['cmake', '--build', cmakePath(buildDir), '--target', 'nbashowtime'] + (engineOnly ? [] : ['nbagame']))
+        commandLine(['cmake', '--build', cmakePath(buildDir), '--target', 'nbashowtime', 'nbasetup'] + (engineOnly ? [] : ['nbagame']))
     }
 }
 
@@ -186,5 +206,35 @@ def pruneJniLibs = tasks.register('pruneJniLibs') {
     }
 }
 
-tasks.named('preBuild') { dependsOn fetchSdl, nativeTasks, pruneJniLibs }
+// ---- Zig, for the app's own setup ----
+// The compiler goes in with the libraries as libzig.so (an app may only run programs from its
+// library folder), and the part of its lib/ folder that compiling the game needs as an asset,
+// which the setup unpacks: C headers, and the sources of compiler-rt, which Zig builds itself.
+def packZig = tasks.register('packZig') {
+    mustRunAfter nativeTasks
+    inputs.property('zig', zigDirs.collectEntries { [(it.key): it.value.name] })
+    doLast {
+        abis.each { abi ->
+            def dest = new File(jniLibsDir, "${abi}/libzig.so")
+            if (zigDirs[abi]) copy { from new File(zigDirs[abi], 'zig'); into dest.parentFile; rename { 'libzig.so' } }
+            else project.delete(dest)
+        }
+        if (!zigDirs) logger.lifecycle("No Zig for Android in ${zigRoot}: this APK cannot build the game on the device (docs/android.md)")
+    }
+}
+def zigLibZip = tasks.register('zigLibZip', Zip) {
+    onlyIf { !zigDirs.isEmpty() }
+    if (zigDirs) from(new File(zigDirs.values().first(), 'lib')) {
+        include 'include/**', 'std/**', 'compiler_rt/**', 'compiler_rt.zig', 'c/**', 'c.zig'
+        ['generic-musl', 'any-linux-any', 'aarch64-linux-musl', 'x86_64-linux-musl'].each { include "libc/include/${it}/**" }
+    }
+    archiveFileName = 'zig-lib.zip'
+    destinationDirectory = setupAssetsDir
+}
+def pruneZigLib = tasks.register('pruneZigLib') {
+    onlyIf { zigDirs.isEmpty() }
+    doLast { project.delete(setupAssetsDir) }
+}
+
+tasks.named('preBuild') { dependsOn fetchSdl, nativeTasks, pruneJniLibs, packZig, zigLibZip, pruneZigLib }
 tasks.matching { it.name in ['validateSigningRelease', 'packageRelease'] }.configureEach { dependsOn makeKeystore }

@@ -127,9 +127,12 @@ never unpacked twice). The CHD can't be inside a nested zip. A MAME rom folder w
 
 Command line (no window), used by RecompLauncher's setup step and handy for testing:
 
-    nbalauncher --rom PATH --out DIR [--keep-build] [--jobs N]
+    nbalauncher --rom PATH --out DIR [--target android] [--keep-build] [--jobs N]
 
 `--rom=PATH` and `--out=DIR` work too. `--keep-build` keeps `DIR/.build` (generated C, objects).
+`--target android` builds the game files for the Android app instead (`android-x86_64` for
+emulators): the library `nbagame-<abi>.so` and `data/`, with no engine and no build marker. It
+needs no engine in the release, only the game library sources and Zig.
 Besides the build log it prints `progress <0..1> <step>` lines, and exits with:
 
 | code | meaning |
@@ -250,7 +253,10 @@ To check the file, turn on Developer tools in RecompLauncher (Settings, Develope
   built with MSVC-ABI clang can still load a MinGW-ABI DLL.
 - **macOS**: the structure is ready (Zig targets macOS, and the library is `nbagame.dylib`). Still
   needed: building the engine there, and an app bundle layout.
-- **Android**: compiling on the device isn't practical. For now the APK is built by hand on a
-  computer: the launcher generates the C (`--keep-build`), and `android/` cross-compiles it with
-  the NDK and packages it with the engine (see [android.md](android.md)). Still planned: a
-  launcher target that does this for players.
+- **Android**: the app runs this same build on the device, from the ROM zip the player picks,
+  with Zig packaged in the APK (`launcher/src/android_setup.cpp`; see [android.md](android.md)).
+  The launcher on a computer can also make the game files for it: **Build for: Android** in the
+  window, or `--target android`. It makes `nbagame-arm64-v8a.so` and `data/` and installs no
+  engine, and the two are copied to the app's folder on the device. That is for devices the
+  build does not work on, and for emulators. Tested on Windows, with the result running on a
+  device and on the emulator.

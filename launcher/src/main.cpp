@@ -2,8 +2,9 @@
 // once: the result is a standalone folder with the game executable and its data.
 //
 // usage: nbalauncher                                   (window)
-//        nbalauncher --rom PATH --out DIR [--keep-build] [--jobs N]   (no window: prints
-//        "progress <0..1> <step>" lines; exit codes below and in docs/launcher.md)
+//        nbalauncher --rom PATH --out DIR [--target android] [--keep-build] [--jobs N]
+//        (no window: prints "progress <0..1> <step>" lines; exit codes below and in
+//        docs/launcher.md; --target android makes the game files for the Android app)
 #include <algorithm>
 #include <cfloat>
 #include <cstdint>
@@ -64,8 +65,16 @@ int run_cli(int argc, char** argv) {
     else if (a.rfind("--out=", 0) == 0) out = from_u8(a.substr(6).c_str());
     else if (a == "--jobs" && next) opt.jobs = std::atoi(argv[++i]);
     else if (a == "--keep-build") opt.keep_build_files = true;
-    else {
-      std::fprintf(stderr, "usage: nbalauncher [--rom PATH --out DIR [--keep-build] [--jobs N]]\n");
+    else if ((a == "--target" && next) || a.rfind("--target=", 0) == 0) {
+      const std::string t = a == "--target" ? argv[++i] : a.substr(9);
+      if (t == "android") opt.target = Target::AndroidArm64;
+      else if (t == "android-x86_64") opt.target = Target::AndroidX64;  // emulators
+      else if (t != "native") {
+        std::fprintf(stderr, "--target is native, android or android-x86_64\n");
+        return kExitUsage;
+      }
+    } else {
+      std::fprintf(stderr, "usage: nbalauncher [--rom PATH --out DIR [--target android] [--keep-build] [--jobs N]]\n");
       return kExitUsage;
     }
   }
@@ -77,7 +86,8 @@ int run_cli(int argc, char** argv) {
   std::fflush(stdout);
   const Toolchain tc = find_toolchain();
   for (const auto& p : tc.problems) std::fprintf(stderr, "toolchain: %s\n", p.c_str());
-  if (!tc.ok()) return kExitNoToolchain;
+  if (!is_android(opt.target) && !tc.engine_problem.empty()) std::fprintf(stderr, "toolchain: %s\n", tc.engine_problem.c_str());
+  if (!(is_android(opt.target) ? tc.ok_for_android() : tc.ok())) return kExitNoToolchain;
   opt.roms = scan_romset(rom);
   print_romset(opt.roms);
   if (!opt.roms.complete()) {
@@ -180,6 +190,8 @@ struct App {
   std::unique_ptr<BuildState> build;
   std::thread build_thread;
   bool keep_build = false;
+  int target = 0;        // 0 this computer, 1 Android (chosen in the window)
+  int built_target = 0;  // what the last build was for
   bool show_log = false, failure_shown = false;
   std::string status;
 
@@ -229,6 +241,8 @@ void start_build(App& app) {
   }
   opt.install_dir = from_u8(app.dir_buf);
   opt.keep_build_files = app.keep_build;
+  opt.target = app.target == 1 ? Target::AndroidArm64 : Target::Native;
+  app.built_target = app.target;
   const Toolchain tc = *app.tc;
   BuildState* st = app.build.get();
   app.build_thread = std::thread([st, opt, tc] {
@@ -410,7 +424,7 @@ void draw(App& app) {
     have_roms = app.roms != nullptr;
     roms_ok = have_roms && app.roms->complete();
     tc_loading = app.tc_loading;
-    tc_ok = app.tc && app.tc->ok();
+    tc_ok = app.tc && (app.target == 1 ? app.tc->ok_for_android() : app.tc->ok());
   }
 
   begin_card("rom", 1, "ROM SET", roms_ok);
@@ -462,6 +476,18 @@ void draw(App& app) {
   ImGui::InputTextWithHint("##dir", "Where to put the game", app.dir_buf, sizeof app.dir_buf);
   ImGui::SameLine();
   if (ImGui::Button("Choose...")) SDL_ShowOpenFolderDialog(on_dir_picked, &app, app.window, app.dir_buf, false);
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted("Build for");
+  ImGui::SameLine();
+  ImGui::RadioButton("This computer", &app.target, 0);
+  ImGui::SameLine();
+  ImGui::RadioButton("Android", &app.target, 1);
+  if (app.target == 1) {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("Makes the game files for the NBA Showtime app (the APK from the release page): "
+                       "nbagame-arm64-v8a.so and the data folder, which you copy to the device.");
+    ImGui::PopStyleColor();
+  }
   checkbox("Keep build files (generated C code and objects, for debugging)", &app.keep_build);
   ImGui::EndDisabled();
   end_card();
@@ -475,18 +501,24 @@ void draw(App& app) {
              app.build && app.show_log ? std::max(ImGui::GetContentRegionAvail().y, em * 17.0f) : 0);
   {
     std::lock_guard<std::mutex> lk(app.m);
-    if (app.tc)
+    if (app.tc) {
       for (const auto& p : app.tc->problems) status_line(false, p.c_str(), "");
+      if (app.target == 0 && !app.tc->engine_problem.empty()) status_line(false, app.tc->engine_problem.c_str(), "");
+    }
   }
   const bool ready = tc_ok && roms_ok && app.dir_buf[0] && !building;
   const float row_y = ImGui::GetCursorPosY(), row_h = em * 2.5f;
   const ImVec2 tall(0, row_h);
   if (built) {
-    if (accent_button("PLAY", kGold, 0xFFE07A, 0xE0B020, kNavy)) {
+    if (app.built_target == 1) {
+      ImGui::TextWrapped("Built for Android. Install the NBA Showtime APK on the device and start it once. Then "
+                         "copy nbagame-arm64-v8a.so and the data folder from the install folder to "
+                         "Android/data/io.github.playingkarrde.nbashowtime/files/ on the device, and start the app again.");
+    } else if (accent_button("PLAY", kGold, 0xFFE07A, 0xE0B020, kNavy)) {
       const fs::path dir = from_u8(app.dir_buf);
       if (!spawn_detached({u8(game_executable(dir))}, dir)) app.status = SDL_GetError();
     }
-    ImGui::SameLine();
+    if (app.built_target != 1) ImGui::SameLine();
     if (ImGui::Button("Open folder", tall)) SDL_OpenURL(("file://" + std::string(app.dir_buf)).c_str());
     ImGui::SameLine();
     ImGui::BeginDisabled(!ready);

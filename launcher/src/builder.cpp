@@ -5,7 +5,9 @@
 #include <ctime>
 #include <thread>
 
+#ifndef __ANDROID__
 #include <SDL3/SDL.h>
+#endif
 #include <libchdr/chd.h>
 
 #include "miniz.h"
@@ -34,6 +36,10 @@ fs::path game_executable(const fs::path& install_dir) {
   return install_dir / (std::string("nbashowtime") + kExe);
 }
 fs::path game_library(const fs::path& install_dir) { return install_dir / kGameLib; }
+const char* android_abi(Target t) { return t == Target::AndroidX64 ? "x86_64" : "arm64-v8a"; }
+fs::path android_game_library(const fs::path& install_dir, Target t) {
+  return install_dir / (std::string("nbagame-") + android_abi(t) + ".so");
+}
 
 /* ---- BuildState ---- */
 void BuildState::add_log(const std::string& line) {
@@ -65,6 +71,7 @@ void BuildState::set_progress(float p) {
 }
 
 /* ---- toolchain discovery ---- */
+#ifndef __ANDROID__  // the app's setup fills in its own (android_setup.cpp)
 Toolchain find_toolchain() {
   Toolchain tc;
   const fs::path base = launcher_dir();
@@ -95,7 +102,7 @@ Toolchain find_toolchain() {
   }
   bool have_exe = false;
   for (const auto& f : tc.engine_files) have_exe |= f.name == exe_name && fs::exists(f.src, ec);
-  if (!have_exe) tc.problems.push_back("the game engine was not found (expected " + u8(base / exe_name) + ")");
+  if (!have_exe) tc.engine_problem = "the game engine was not found (expected " + u8(base / exe_name) + ")";
   if (!fs::exists(tc.include_dir / "recomp.h", ec) || !fs::exists(tc.module_src, ec))
     tc.problems.push_back("the game library sources were not found (expected " + u8(packaged / "module") + ")");
 
@@ -115,6 +122,7 @@ Toolchain find_toolchain() {
   }
   return tc;
 }
+#endif
 
 /* ---- boot snapshot ---- */
 namespace {
@@ -223,12 +231,14 @@ bool run_build(const BuildOptions& opt, const Toolchain& tc, BuildState& st) {
     st.failed = true;
     return false;
   };
-  if (!tc.ok()) return fail(tc.problems.front());
+  const bool android = is_android(opt.target);
+  if (!tc.problems.empty()) return fail(tc.problems.front());
+  if (!android && !tc.engine_problem.empty()) return fail(tc.engine_problem);
   if (!opt.roms.complete()) return fail("the ROM set is incomplete");
   std::error_code ec;
   const fs::path inst = opt.install_dir;
   const fs::path data = inst / "data";
-  const fs::path work = inst / ".build";
+  const fs::path work = opt.work_dir.empty() ? inst / ".build" : opt.work_dir;
   fs::create_directories(data, ec);
   if (ec) return fail("cannot create " + u8(data) + ": " + ec.message());
   fs::remove_all(work, ec);
@@ -287,9 +297,14 @@ bool run_build(const BuildOptions& opt, const Toolchain& tc, BuildState& st) {
   st.set_step("Compiling", 0.22f);
   const fs::path obj = work / "obj";
   fs::create_directories(obj, ec);
-  const std::vector<std::string> flags = {
+  // An Android library: the generated code calls nothing but the engine's hooks, so it needs
+  // no C library and no NDK. Zig has no Android headers; musl's serve for <stdint.h> and
+  // <string.h>, and nothing of musl is linked (-nostdlib below).
+  const std::string triple = opt.target == Target::AndroidX64 ? "x86_64-linux-musl" : "aarch64-linux-musl";
+  std::vector<std::string> flags = {
       "-O2", "-std=gnu11", "-DNDEBUG", "-fno-sanitize=all", "-w", "-ffp-contract=off", "-fno-strict-aliasing",
       "-fPIC", "-fvisibility=hidden", "-DRECOMP_GAME_MODULE", "-I" + u8(tc.include_dir), "-I" + u8(gen)};
+  if (android) flags.insert(flags.end(), {"-target", triple});
   std::vector<CompileJob> jobs;
   // Biggest first, so the long generated files don't end up last.
   std::vector<fs::path> srcs = c_files(gen);
@@ -336,19 +351,44 @@ bool run_build(const BuildOptions& opt, const Toolchain& tc, BuildState& st) {
 
   // 5) Link the library and install the engine next to it.
   st.set_step("Linking", 0.93f);
-  const fs::path lib = game_library(inst);
-  std::vector<std::string> link = {u8(tc.zig), "cc", "-shared", "-o", u8(lib)};
+  const fs::path lib = !opt.library.empty() ? opt.library
+                       : android ? android_game_library(inst, opt.target) : game_library(inst);
+  // Linked under another name and renamed, so a library there is never half written.
+  const fs::path lib_tmp = lib.parent_path() / ("new-" + u8(lib.filename()));
+  std::vector<std::string> link = {u8(tc.zig), "cc", "-shared", "-o", u8(opt.library.empty() ? lib : lib_tmp)};
   for (const auto& j : jobs) link.push_back(u8(j.obj));
+  if (android) {
+    // No C library, but Zig's compiler-rt: the compiler calls memcpy for struct copies on some
+    // targets, and the library must not need a symbol from outside. 16 KB pages, as Android 15
+    // devices can have.
+    link.insert(link.end(), {"-target", triple, "-nostdlib", "-lcompiler_rt", "-s", "-Wl,-z,max-page-size=16384"});
+  } else {
 #ifndef _WIN32
-  link.push_back("-lm");
+    link.push_back("-lm");
 #endif
+  }
   std::string out;
   int code = -1;
   if (!run_process(link, out, code) || code != 0) return fail("link failed:\n" + out);
 #ifdef _WIN32
   // Zig leaves the DLL's import library next to it, named after the first object; nothing uses it.
-  if (!jobs.empty()) fs::remove(inst / (u8(jobs.front().obj.stem()) + ".lib"), ec);
+  if (!android && !jobs.empty()) fs::remove(inst / (u8(jobs.front().obj.stem()) + ".lib"), ec);
 #endif
+  if (android) {
+    // The engine is the app on the device. data/build.txt and the built-* marker describe a
+    // build for this computer, which may be in the same folder: leave them alone.
+    if (!opt.keep_build_files) fs::remove_all(work, ec);
+    if (!opt.library.empty()) {
+      fs::rename(lib_tmp, lib, ec);
+      if (ec) return fail("cannot write " + u8(lib) + ": " + ec.message());
+    }
+    st.set_step("Done", 1.0f);
+    st.add_log("Built " + u8(lib));
+    if (opt.library.empty())
+      st.add_log("Install the NBA Showtime APK on the device and start it once. Then copy " + u8(lib.filename()) +
+               " and the data folder from " + u8(inst) + " to Android/data/io.github.playingkarrde.nbashowtime/files/ on the device.");
+    return true;
+  }
   for (const auto& f : tc.engine_files) {
     const fs::path dest = inst / from_u8(f.name);
     if (fs::exists(dest, ec) && fs::equivalent(f.src, dest, ec)) continue;  // built in place

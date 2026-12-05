@@ -1,7 +1,7 @@
-# Checks that the Android port still builds: SDL3, the engine and the app around them, for arm64.
-# The game library is left out (nba.engineOnly): it is compiled from C code generated from the
-# ROM, which is not here. So the APK made here cannot start a game, and is not published.
-# See docs/android.md.
+# Checks that the Android port still builds: SDL3, the engine, the setup that builds the game on
+# the device and the app around them, for arm64. The game library is not part of the app
+# (nba.engineOnly), and neither is the compiler here: the release workflow builds the APK that
+# is published. See docs/android.md.
 name: Android
 
 on:
@@ -44,4 +44,5 @@ jobs:
           unzip -l "$apk" | tee apk.txt
           grep -q 'lib/arm64-v8a/libmain.so' apk.txt
           grep -q 'lib/arm64-v8a/libSDL3.so' apk.txt
+          grep -q 'lib/arm64-v8a/libnbasetup.so' apk.txt
           if grep -q 'libnbagame' apk.txt; then echo "::error::a game library in a CI build"; exit 1; fi

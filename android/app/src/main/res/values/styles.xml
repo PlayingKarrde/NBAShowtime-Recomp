@@ -1,4 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="AppTheme" parent="android:Theme.NoTitleBar.Fullscreen" />
+    <style name="SetupTheme" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/setup_background</item>
+        <item name="android:colorAccent">@color/setup_accent</item>
+        <item name="android:statusBarColor">@color/setup_background</item>
+        <item name="android:navigationBarColor">@color/setup_background</item>
+    </style>
+    <color name="setup_background">#10141C</color>
+    <color name="setup_accent">#F2A33A</color>
 </resources>

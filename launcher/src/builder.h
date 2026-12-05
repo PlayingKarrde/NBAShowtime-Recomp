@@ -19,14 +19,27 @@ struct Toolchain {
   fs::path zig;                    // zig executable
   std::string zig_version;
   std::vector<std::string> problems;
-  bool ok() const { return problems.empty(); }
+  std::string engine_problem;      // no engine to install: only matters for a build for this computer
+  bool ok() const { return problems.empty() && engine_problem.empty(); }
+  bool ok_for_android() const { return problems.empty(); }
 };
 Toolchain find_toolchain();
 
+// What the game library is built for. An Android build makes only the library and data/: the
+// app (engine and SDL3) is the release's APK. The app runs this same build on the device
+// (android_setup.cpp); the launcher's Android build is for copying the result to a device.
+enum class Target { Native, AndroidArm64, AndroidX64 };
+inline bool is_android(Target t) { return t != Target::Native; }
+const char* android_abi(Target t);  // "arm64-v8a", "x86_64"
+
 struct BuildOptions {
   RomSet roms;
+  Target target = Target::Native;
   fs::path install_dir;
   bool keep_build_files = false;  // keep the generated C and objects (install_dir/.build)
+  // The app's own setup on an Android device sets these; elsewhere they are empty.
+  fs::path work_dir;              // build folder, instead of install_dir/.build
+  fs::path library;               // where the game library goes, instead of install_dir
   int jobs = 0;                   // parallel compiles (0 = one per CPU)
 };
 
@@ -54,3 +67,4 @@ bool run_build(const BuildOptions& opt, const Toolchain& tc, BuildState& st);
 
 fs::path game_executable(const fs::path& install_dir);
 fs::path game_library(const fs::path& install_dir);
+fs::path android_game_library(const fs::path& install_dir, Target t);  // nbagame-<abi>.so
