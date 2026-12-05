@@ -54,7 +54,7 @@ static struct {
 } U;
 
 static const char* kVS =
-    "#version 330 core\n"
+    NBA_GLSL_HEADER
     "layout(location=0) in vec2 a_pos; layout(location=1) in vec2 a_loc;\n"
     "layout(location=2) in vec4 a_col; layout(location=3) in vec4 a_col2;\n"
     "layout(location=4) in vec4 a_p0; layout(location=5) in vec4 a_p1;\n"
@@ -66,7 +66,7 @@ static const char* kVS =
     "}\n";
 
 static const char* kFS =
-    "#version 330 core\n"
+    NBA_GLSL_HEADER
     "in vec2 v_loc; in vec4 v_col; flat in vec4 v_col2; flat in vec4 v_p0; in vec4 v_p1;\n"
     "uniform sampler2D u_tex;\n"
     "out vec4 o_col;\n"

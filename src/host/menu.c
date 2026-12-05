@@ -940,7 +940,7 @@ static int key_nav(const SDL_KeyboardEvent* k) {
     case SDLK_LEFT: return NAV_LEFT;
     case SDLK_RIGHT: return NAV_RIGHT;
     case SDLK_RETURN: case SDLK_KP_ENTER: case SDLK_SPACE: return k->repeat ? NAV_NONE : NAV_ACCEPT;
-    case SDLK_ESCAPE: case SDLK_BACKSPACE: return k->repeat ? NAV_NONE : NAV_BACK;
+    case SDLK_ESCAPE: case SDLK_BACKSPACE: case SDLK_AC_BACK: return k->repeat ? NAV_NONE : NAV_BACK;
     case SDLK_Q: case SDLK_PAGEUP: return NAV_PREV_TAB;
     case SDLK_E: case SDLK_PAGEDOWN: return NAV_NEXT_TAB;
     case SDLK_TAB: return (k->mod & SDL_KMOD_SHIFT) ? NAV_PREV_TAB : NAV_NEXT_TAB;

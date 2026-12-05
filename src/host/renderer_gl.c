@@ -1,4 +1,4 @@
-// OpenGL 3.3 renderer backend for the Banshee 3D pipeline.
+// OpenGL 3.3 (OpenGL ES 3.0 on Android) renderer backend for the Banshee 3D pipeline.
 //
 // Triangles from the setup unit are batched while the pipeline state stays the same and drawn at
 // an arbitrary resolution (render scale x 512x384). The fragment shader implements the same
@@ -35,13 +35,13 @@ int nba_gl_load(void) {
 
 /* ---- shaders ---- */
 static const char* kVS =
-    "#version 330 core\n"
+    NBA_GLSL_HEADER
     "layout(location=0) in vec2 a_pos;\n"
     "layout(location=1) in vec3 a_zw;\n" /* z, 1/w (depth), 1/w (TMU) */
     "layout(location=2) in vec4 a_col;\n"
     "layout(location=3) in vec2 a_st;\n"
     "uniform float u_yorigin; uniform int u_flip; uniform vec2 u_xrange;\n"
-    "noperspective out vec4 v_col; noperspective out vec3 v_zw; noperspective out vec2 v_st;\n"
+    "NBA_NOPERSP out vec4 v_col; NBA_NOPERSP out vec3 v_zw; NBA_NOPERSP out vec2 v_st;\n"
     "void main() {\n"
     "  float y = u_flip != 0 ? (u_yorigin + 1.0 - a_pos.y) : a_pos.y;\n"
     "  gl_Position = vec4((a_pos.x - u_xrange.x) * u_xrange.y - 1.0, 1.0 - y / 192.0, 0.0, 1.0);\n"
@@ -49,13 +49,19 @@ static const char* kVS =
     "}\n";
 
 static const char* kFS =
-    "#version 330 core\n"
-    "noperspective in vec4 v_col; noperspective in vec3 v_zw; noperspective in vec2 v_st;\n"
+    NBA_GLSL_HEADER
+    "NBA_NOPERSP in vec4 v_col; NBA_NOPERSP in vec3 v_zw; NBA_NOPERSP in vec2 v_st;\n"
     "uniform uint u_cp, u_fbz, u_am, u_tm, u_chroma, u_za;\n"
     "uniform vec4 u_color0, u_color1;\n"
     "uniform vec2 u_texsize;\n" /* LOD 0 width/height in texels */
     "uniform int u_tex;\n"
     "uniform sampler2D u_sampler;\n"
+    "#ifdef NBA_GLES\n"
+    "uniform float u_lodbias;\n" /* ES has no GL_TEXTURE_LOD_BIAS */
+    "#define TEX(uv) texture(u_sampler, uv, u_lodbias)\n"
+    "#else\n"
+    "#define TEX(uv) texture(u_sampler, uv)\n"
+    "#endif\n"
     "out vec4 o_col;\n"
     "uint bits(uint v, int lo, int n) { return (v >> uint(lo)) & ((1u << uint(n)) - 1u); }\n"
     "float combine(bool zero_other, bool sub_local, float other, float local, float f, bool rev,\n"
@@ -81,7 +87,7 @@ static const char* kFS =
     "  vec4 texc = vec4(0.0);\n"
     "  if (u_tex != 0) {\n"
     "    vec2 st = (bits(u_tm, 0, 1) != 0u) ? v_st / v_zw.z : v_st;\n"
-    "    vec4 tl = texture(u_sampler, st / u_texsize);\n"
+    "    vec4 tl = TEX(st / u_texsize);\n"
     "    float lodfrac = 0.0;\n"
     "    uint tcm = bits(u_tm, 14, 3), tcam = bits(u_tm, 23, 3);\n"
     "    vec3 f = vec3(0.0);\n"
@@ -159,7 +165,7 @@ static struct {
   float scale;
   float xmin, xmax; /* game X range shown (0..512 at 4:3; wider for widescreen) */
   GLuint prog, vao, vbo, fbo, blit_fbo;
-  GLint u_xrange, u_cp, u_fbz, u_am, u_tm, u_chroma, u_za, u_color0, u_color1, u_texsize, u_tex, u_sampler, u_yorigin, u_flip;
+  GLint u_xrange, u_cp, u_fbz, u_am, u_tm, u_chroma, u_za, u_color0, u_color1, u_texsize, u_tex, u_sampler, u_yorigin, u_flip, u_lodbias;
   Target col[MAX_TARGETS], aux[MAX_TARGETS];
   TexEntry tex[TEX_CACHE];
   uint64_t use_clock;
@@ -311,7 +317,11 @@ static void apply_sampler(const TexInfo* ti, const TexEntry* e) {
                                    : (mip ? GL_NEAREST_MIPMAP_NEAREST : GL_NEAREST));
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, ti->clamp_s ? GL_CLAMP_TO_EDGE : ti->mirror_s ? GL_MIRRORED_REPEAT : GL_REPEAT);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, ti->clamp_t ? GL_CLAMP_TO_EDGE : ti->mirror_t ? GL_MIRRORED_REPEAT : GL_REPEAT);
+#ifdef NBA_GLES
+  glUniform1f(G.u_lodbias, ti->lodbias); /* the program is in use (apply_state) */
+#else
   glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, ti->lodbias);
+#endif
 }
 
 /* ---- state ---- */
@@ -510,7 +520,7 @@ int renderer_gl_init(float scale, float aspect, RendererGlFrameFn fn, void* user
     return -1;
   }
 #define U(n) G.u_##n = glGetUniformLocation(G.prog, "u_" #n)
-  U(xrange); U(cp); U(fbz); U(am); U(tm); U(chroma); U(za); U(color0); U(color1); U(texsize); U(tex); U(sampler); U(yorigin); U(flip);
+  U(xrange); U(cp); U(fbz); U(am); U(tm); U(chroma); U(za); U(color0); U(color1); U(texsize); U(tex); U(sampler); U(yorigin); U(flip); U(lodbias);
 #undef U
   glGenVertexArrays(1, &G.vao);
   glBindVertexArray(G.vao);

@@ -27,6 +27,11 @@
 #ifdef _WIN32
 #include <windows.h>
 typedef LPVOID HostFiber;
+#elif defined(__ANDROID__)
+/* Android's C library has no makecontext/swapcontext: fibers switch with nba_fiber_swap (below). */
+#include <sys/mman.h>
+typedef struct { void* sp; void* stack; size_t stack_size; } HostFiberImpl;
+typedef HostFiberImpl* HostFiber;
 #else
 #include <sys/mman.h>
 #include <ucontext.h>
@@ -71,6 +76,106 @@ static void WINAPI exec_fiber_entry(LPVOID arg);
 static HostFiber fiber_create_with(void (WINAPI* fn)(LPVOID), size_t stack) { return CreateFiber(stack, fn, NULL); }
 static HostFiber fiber_create(void) { return fiber_create_with(fiber_entry, FIBER_STACK); }
 static void fiber_destroy(HostFiber f) { DeleteFiber(f); }
+#elif defined(__ANDROID__)
+/* nba_fiber_swap(&from_sp, to_sp): pushes the callee-saved registers, stores the stack pointer in
+   *from_sp, takes to_sp as the stack and pops the registers saved there. A new fiber's stack is
+   laid out as if it had been switched away from just before its entry function (which never
+   returns). The FP control register is not part of it: recomp_fpu_host_sync sets it again. */
+void nba_fiber_swap(void** from_sp, void* to_sp);
+#if defined(__aarch64__)
+#define FIBER_FRAME 176   /* x19-x30 and d8-d15, 16-byte aligned */
+#define FIBER_FRAME_PC 11 /* x30 */
+__asm__(
+    ".text\n.align 4\n.global nba_fiber_swap\n.hidden nba_fiber_swap\n.type nba_fiber_swap,%function\n"
+    "nba_fiber_swap:\n"
+    "  sub sp, sp, #176\n"
+    "  stp x19, x20, [sp, #0]\n  stp x21, x22, [sp, #16]\n  stp x23, x24, [sp, #32]\n"
+    "  stp x25, x26, [sp, #48]\n  stp x27, x28, [sp, #64]\n  stp x29, x30, [sp, #80]\n"
+    "  stp d8, d9, [sp, #96]\n  stp d10, d11, [sp, #112]\n  stp d12, d13, [sp, #128]\n  stp d14, d15, [sp, #144]\n"
+    "  mov x2, sp\n  str x2, [x0]\n  mov sp, x1\n"
+    "  ldp x19, x20, [sp, #0]\n  ldp x21, x22, [sp, #16]\n  ldp x23, x24, [sp, #32]\n"
+    "  ldp x25, x26, [sp, #48]\n  ldp x27, x28, [sp, #64]\n  ldp x29, x30, [sp, #80]\n"
+    "  ldp d8, d9, [sp, #96]\n  ldp d10, d11, [sp, #112]\n  ldp d12, d13, [sp, #128]\n  ldp d14, d15, [sp, #144]\n"
+    "  add sp, sp, #176\n  ret\n"
+    ".size nba_fiber_swap, .-nba_fiber_swap\n");
+#elif defined(__x86_64__)
+#define FIBER_FRAME 64   /* r15 r14 r13 r12 rbx rbp, the return address, and a slot that leaves the
+                            stack as after a call (16n + 8) at the entry function */
+#define FIBER_FRAME_PC 6
+__asm__(
+    ".text\n.globl nba_fiber_swap\n.hidden nba_fiber_swap\n.type nba_fiber_swap,@function\n"
+    "nba_fiber_swap:\n"
+    "  pushq %rbp\n  pushq %rbx\n  pushq %r12\n  pushq %r13\n  pushq %r14\n  pushq %r15\n"
+    "  movq %rsp, (%rdi)\n  movq %rsi, %rsp\n"
+    "  popq %r15\n  popq %r14\n  popq %r13\n  popq %r12\n  popq %rbx\n  popq %rbp\n"
+    "  ret\n"
+    ".size nba_fiber_swap, .-nba_fiber_swap\n");
+#else
+#error "no fiber switch for this Android ABI (arm64-v8a and x86_64 are supported)"
+#endif
+/* Where fiber stacks come from. The host work (events, sound, presenting) runs on whichever
+   fiber the game swaps buffers from, and on Android that work calls into Java, where the runtime
+   compares the stack pointer with the calling thread's own stack: from a stack mapped anywhere
+   else it throws StackOverflowError. So the host gives a pool that lies inside its thread's
+   stack (recomp_fiber_pool, in FIBER_STACK slots); without one, or when it is full, stacks are
+   mapped separately. */
+enum { POOL_MAX_SLOTS = 512 };
+static char* pool_base;
+static int pool_slots;
+static uint8_t pool_used[POOL_MAX_SLOTS];
+
+void recomp_fiber_pool(void* base, size_t size) {
+  pool_base = base;
+  pool_slots = (int)(size / FIBER_STACK < POOL_MAX_SLOTS ? size / FIBER_STACK : POOL_MAX_SLOTS);
+  memset(pool_used, 0, sizeof pool_used);
+}
+
+static void* stack_alloc(size_t size) {
+  const int n = (int)(size / FIBER_STACK);
+  for (int i = 0; i + n <= pool_slots; ++i) {
+    int j = 0;
+    while (j < n && !pool_used[i + j]) ++j;
+    if (j == n) {
+      memset(pool_used + i, 1, (size_t)n);
+      return pool_base + (size_t)i * FIBER_STACK;
+    }
+    i += j; /* slot i + j is taken: go on after it */
+  }
+  if (pool_slots) vegas_log("proc: the fiber stack pool is full");
+  return mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+}
+
+static void stack_free(void* stack, size_t size) {
+  const char* p = stack;
+  if (pool_slots && p >= pool_base && p < pool_base + (size_t)pool_slots * FIBER_STACK) {
+    memset(pool_used + (p - pool_base) / FIBER_STACK, 0, size / FIBER_STACK);
+    madvise(stack, size, MADV_DONTNEED); /* give the pages back; they read as zero again */
+  } else munmap(stack, size);
+}
+
+static HostFiberImpl scheduler_impl, abandoned_impl;
+static void ensure_scheduler(void) { if (!scheduler_fiber) scheduler_fiber = &scheduler_impl; }
+static void fiber_switch(HostFiber from, HostFiber to) {
+  nba_fiber_swap(&from->sp, to->sp);
+  recomp_fpu_host_sync();
+}
+static void fiber_entry(void);
+static void exec_fiber_entry(void);
+static HostFiber fiber_create_with(void (*fn)(void), size_t stack) {
+  HostFiberImpl* f = calloc(1, sizeof *f);
+  f->stack_size = stack;
+  f->stack = stack_alloc(f->stack_size);
+  uintptr_t* frame = (uintptr_t*)((char*)f->stack + f->stack_size - FIBER_FRAME);
+  memset(frame, 0, FIBER_FRAME);
+  frame[FIBER_FRAME_PC] = (uintptr_t)fn;
+  f->sp = frame;
+  return f;
+}
+static HostFiber fiber_create(void) { return fiber_create_with(fiber_entry, FIBER_STACK); }
+static void fiber_destroy(HostFiber f) {
+  stack_free(f->stack, f->stack_size);
+  free(f);
+}
 #else
 static HostFiberImpl scheduler_impl, abandoned_impl;
 static void ensure_scheduler(void) { if (!scheduler_fiber) scheduler_fiber = &scheduler_impl; }

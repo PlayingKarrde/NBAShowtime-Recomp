@@ -165,13 +165,33 @@ static void parse_line(Settings* s, char* key, char* val) {
   }
 }
 
+const char* host_base_path(void) {
+#ifdef __ANDROID__
+  /* The app's own folder on shared storage (Android/data/<package>/files/): the one place both
+     the app and the user (adb, a USB cable) can put files, with no permission to ask for. */
+  static char base[1100];
+  if (!base[0]) {
+    const char* ext = SDL_GetAndroidExternalStoragePath();
+    if (!ext) ext = SDL_GetAndroidInternalStoragePath();
+    if (ext) snprintf(base, sizeof base, "%s/", ext);
+  }
+  return base[0] ? base : NULL;
+#else
+  return SDL_GetBasePath();
+#endif
+}
+
 const char* settings_path(void) {
   if (g_path[0]) return g_path;
-  const char* base = SDL_GetBasePath();
+  const char* base = host_base_path();
   if (base) {
     snprintf(g_path, sizeof g_path, "%ssettings.ini", base);
+#ifdef __ANDROID__
+    return g_path; /* always there, next to data/ */
+#else
     FILE* f = fopen(g_path, "rb");
     if (f) { fclose(f); return g_path; }
+#endif
   }
   char* pref = SDL_GetPrefPath(NULL, "NBAShowtimeRecomp");
   if (pref) {
