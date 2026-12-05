@@ -236,6 +236,11 @@ uint32_t ioasic_read(uint32_t p, int size) {
   return size == 1 ? ((off & 1) ? v >> 8 : v & 0xFF) : v;
 }
 
+uint64_t ioasic_write_wait(uint32_t p, uint32_t value) {
+  if (!dcs2_present() || ((p - IOASIC_BASE) & ~1u) != REG_SOUND_OUT) return 0;
+  return dcs2_flush_wait((uint16_t)value, g_vegas.cop0.cycles);
+}
+
 void ioasic_write(uint32_t p, uint32_t value, int size) {
   const uint32_t off = p - IOASIC_BASE;
   if (ioasic_trace) vegas_log("ioasic: write%d +%02X <- %04X", size * 8, off, value);

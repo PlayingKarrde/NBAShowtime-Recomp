@@ -183,8 +183,34 @@ latches, control registers) follow MAME's DCS2 2104 notes:
   Replies the DSP writes during an upload are now held until the host has read the checksum (the
   game drains stray replies after each bank). `DCS_NO_HLE=1` restores the loader path for
   debugging; it needs `IOASIC_COST` at 64.
+- **A queue flush waits for the commands before it** (`dcs2_flush_wait` in dcs2.c). The sound
+  program queues sound calls and track commands in its command interrupt and acts on them once
+  per mixer frame (7.68 ms). 55D2 and 55D3, which the game sends before every bank upload, empty
+  that queue at once. When a match starts the game sends "stop all (sound 0), reserve tracks 0
+  and 5 (55AF 2100), play the matchup music", reads the first team bank's file from the disk
+  (two 256-sector reads) and then sends 55D2 55D3. A real drive needs tens of milliseconds for
+  the read; the disk model needs none, so the flush came 0.3 ms after the commands and discarded
+  all three. Effects:
+  - Track 5 (announcer) was not reserved until the 55AF 2300 at the tip-off. If the crowd loop
+    (sound 0x350, priority 1, no track of its own) was given track 5 in between, it stayed
+    there, and every announcer call, which asks for track 5 with a priority check, lost to it:
+    no commentary until the "stop all" at the quarter break.
+  - The matchup music never played.
+  - The attract music was not stopped, so the team banks overwrote sound data that was playing
+    (the EDDE reply above), and one player-name bank was loaded twice.
+  The flush now waits until the sound program has had 16 ms for the commands written before it.
+  The team bank directory then ends at DRAM 0x0B38–0x0B3B, as in MAME's run.
+- Sound call format, from the sound program (PM 0x28F2–0x32A3): sound number, volume << 8 | pan,
+  then a priority word: bit 15 = play on the track in bits 9–7, bit 14 = only if the priority
+  (bits 6–0, lower wins) beats what that track is playing, bit 13 = an equal priority loses too.
+  Without bit 15 the program picks free tracks that are not reserved. Each call queues a reply
+  with tag 0x02: the mask of the tracks used (0x0100 << track), or 0 when the call was refused.
+  The game does not read these replies; one stays in the output latch until the next bank load.
 - I/O ASIC accesses cost about 0.25 µs each (`IOASIC_COST` in vegas_machine.c).
 - `DCS_LOG_IO=1` logs latch traffic, uploads, checksum replies and vector writes.
+  `DCS_LOG_SCALL=1` logs the sound program's answer to every sound call ("plays" with the track
+  mask, or "REJECTED"), with the priority and busy flag of the six tracks. A track that stays
+  busy at one priority while calls for it are rejected is the failure described above.
   `DCS_TRACE_ON_CMD=<word> DCS_TRACE_AFTER=<dsp cycle> [DCS_TRACE_LEN=<n>]` single-steps the DSP
   after a given host word.
 

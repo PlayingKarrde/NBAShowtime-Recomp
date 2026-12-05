@@ -15,6 +15,9 @@ int dcs2_init(const char* bootrom_path);
 void dcs2_sync(uint64_t now);
 void dcs2_reset_line(int run, uint64_t now);      /* SOUNDCTL bit 0 */
 void dcs2_data_w(uint16_t v, uint64_t now);       /* SOUNDOUT */
+/* Count units the host has to wait before it writes `v`, so that a queue flush (55D2/55D3) does
+   not overtake commands the sound program has not acted on yet. See dcs2.c. */
+uint64_t dcs2_flush_wait(uint16_t v, uint64_t now);
 uint16_t dcs2_data_r(uint64_t now);               /* SOUNDIN read */
 void dcs2_ack_w(uint64_t now);                    /* SOUNDIN write */
 uint16_t dcs2_status(uint64_t now);               /* bits 7:6 for SOUNDSTAT, high byte = output control */

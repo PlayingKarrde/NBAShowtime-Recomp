@@ -52,6 +52,7 @@ static struct {
   /* SPORT0 receive tick: 1 kHz while SYSCONTROL bit 12 is set (the sound program's timebase) */
   uint64_t sport0_next;
   uint64_t output_control_read; /* DSP cycle of the last output-control read */
+  uint64_t command_at;      /* DSP cycle of the last host word that was not a flush or upload data */
   /* SPORT1 autobuffer transmit */
   uint64_t sport_next;      /* DSP cycle of the next transmitted word */
   uint32_t sport_period;    /* DSP cycles per word (fixed point 16.16) */
@@ -185,6 +186,23 @@ static void control_write(int reg, uint16_t v) {
   }
 }
 
+/* debug: DCS_LOG_SCALL logs the sound program's answer to each sound call. The program queues a
+   reply (tag 0x0200) per call: the mask of tracks it started on, or 0 when the call lost to the
+   priority of what the track is playing. Offsets are the sound program's own variables. */
+static int g_log_scall;
+static void scall_log(uint16_t v) {
+  static uint16_t tag;
+  if (tag == 0x0200) {
+    const uint16_t* m = d.dm_sram; /* DM 0x0800.. */
+    printf("dcs2 @%llu: scall %04X pri %02X track %d -> %s %04X; track pri %02X %02X %02X %02X %02X %02X busy %d%d%d%d%d%d\n",
+           (unsigned long long)d.dsp_cycles, m[0x0B9D - 0x800], m[0x0BA8 - 0x800], m[0x0BD5 - 0x800] ? m[0x0B70 - 0x800] : -1,
+           v ? "plays" : "REJECTED", v, m[0x0BFA - 0x800], m[0x0BFB - 0x800], m[0x0BFC - 0x800], m[0x0BFD - 0x800],
+           m[0x0BFE - 0x800], m[0x0BFF - 0x800], m[0x0BD7 - 0x800], m[0x0BD8 - 0x800], m[0x0BD9 - 0x800],
+           m[0x0BDA - 0x800], m[0x0BDB - 0x800], m[0x0BDC - 0x800]);
+  }
+  tag = v;
+}
+
 /* ---------------------------------------------------------------- memory callbacks */
 static uint16_t dm_read(void* u, uint16_t a) {
   (void)u;
@@ -213,7 +231,11 @@ static void dm_write(void* u, uint16_t a, uint16_t v) {
   if ((p = dram_window(a))) { *p = v; return; }
   if ((p = sram_dm(a))) { *p = v; return; }
   if (a >= 0x3FE0) { control_write(a - 0x3FE0, v); return; }
-  if (a >= 0x3800 && a < 0x3A00) { d.idm[a - 0x3800] = v; return; }
+  if (a >= 0x3800 && a < 0x3A00) {
+    if (g_log_scall && a >= 0x3880 && a < 0x3900) scall_log(v);
+    d.idm[a - 0x3800] = v;
+    return;
+  }
   switch (a) {
     case 0x0400: /* acknowledge the input latch */
       if (g_log_io) printf("dcs2 @%llu: DSP acks input (pc %04X)\n", (unsigned long long)d.dsp_cycles, d.cpu.pc);
@@ -415,6 +437,7 @@ static void board_reset(void) {
   d.timer_ignore = 0;
   d.sport_period = 0;
   d.sport0_next = 0;
+  d.command_at = 0;
   memset(&d.up, 0, sizeof d.up);
   adsp_reset(&d.cpu);
   boot();
@@ -490,10 +513,35 @@ static int upload_write(uint16_t v) {
   }
 }
 
+/* The sound program queues sound calls and track commands in its command interrupt and acts on
+   them once per mixer frame (7.68 ms). 55D2 and 55D3, which the game sends before every bank
+   upload, empty that queue at once. When it starts a match the game sends "stop all, reserve the
+   music and speech tracks (55AF), play the matchup music", reads the first team bank's file
+   from the disk, and only then sends 55D2 55D3. A real drive takes tens of milliseconds for that
+   read; the disk model takes none, so the flush arrived 0.3 ms after the commands and threw
+   them away. With no reserved speech track, the crowd loop could settle on it and every
+   announcer call lost to its priority until the game's next "stop all" at the quarter break.
+   So a flush waits until the sound program has had two mixer frames for the commands before it. */
+#define FLUSH_GAP (DCS2_CLOCK / 1000 * 16) /* DSP cycles */
+
+static int is_flush(uint16_t v) { return v == 0x55D2 || v == 0x55D3; }
+
+uint64_t dcs2_flush_wait(uint16_t v, uint64_t now) {
+  if (!d.present || d.in_reset || g_no_hle || !d.up.armed || d.up.state || !is_flush(v)) return 0;
+  dcs2_sync(now);
+  const uint64_t ready = d.command_at + FLUSH_GAP;
+  if (!d.command_at || d.dsp_cycles >= ready) return 0;
+  if (g_log_io)
+    printf("dcs2 @%llu: flush %04X waits %llu cycles for queued commands\n", (unsigned long long)d.dsp_cycles, v,
+           (unsigned long long)(ready - d.dsp_cycles));
+  return ((ready - d.dsp_cycles) * 125u + 15u) / 16u;
+}
+
 void dcs2_data_w(uint16_t v, uint64_t now) {
   if (!d.present) return;
   dcs2_sync(now);
   if (!d.in_reset && upload_write(v)) { g_dcs2_stats.host_writes++; return; }
+  if (!is_flush(v)) d.command_at = d.dsp_cycles;
   if (g_log_io) printf("dcs2 @%llu: host writes %04X (full %d, pc %04X imask %02X latch %d)\n", (unsigned long long)d.dsp_cycles, v, d.input_full, d.cpu.pc, d.cpu.imask, d.cpu.irq_latch[0]);
   d.input_data = v;
   d.input_full = 1;
@@ -604,6 +652,8 @@ int dcs2_init(const char* bootrom_path) {
   d.cpu.mstat_changed = mstat_changed;
   d.cpu.trace_on = getenv("DCS_TRACE") != NULL;
   g_log_io = getenv("DCS_LOG_IO") != NULL;
+  g_log_scall = getenv("DCS_LOG_SCALL") != NULL;
+  if (g_log_io || g_log_scall) setvbuf(stdout, NULL, _IONBF, 0); /* keep the order with stderr logs */
   g_no_hle = getenv("DCS_NO_HLE") != NULL;
   if (getenv("DCS_TRACE_AFTER")) g_trace_after = strtoull(getenv("DCS_TRACE_AFTER"), NULL, 0);
   if (getenv("DCS_TRACE_ON_CMD")) g_trace_cmd = (int)strtol(getenv("DCS_TRACE_ON_CMD"), NULL, 16);
