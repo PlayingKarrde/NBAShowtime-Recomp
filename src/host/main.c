@@ -50,8 +50,11 @@
 //                  the boot state with the host's operator adjustments, and saves nothing else.
 #include <math.h>
 #include <stdarg.h>
-#if defined(__linux__) || defined(__APPLE__)
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(__APPLE__)
 #include <execinfo.h>
+#endif
+#ifdef __ANDROID__
+#include <pthread.h>
 #endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h> /* _NSGetExecutablePath */
@@ -103,6 +106,7 @@ static void attach_parent_console(void) {
 #include "replay.h"
 #include "../../runtime/src/statehash.h"
 #include "settings.h"
+#include "touch.h"
 #include "vegas.h"
 
 /* Exit codes, for launchers (RecompLauncher shows a message for each, see recomplauncher.json). */
@@ -316,6 +320,18 @@ static void save_game_data(void) {
   nvram_save();
   if (H.disk_path[0]) ide_overlay_save(H.disk_path);
 }
+
+#ifdef __ANDROID__
+/* Android can end an app that has left the screen at any time, without telling it: save then. */
+static bool SDLCALL android_lifecycle(void* user, SDL_Event* e) {
+  (void)user;
+  if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+    save_game_data();
+    touch_reset(); /* fingers lifted from now on are not ours to see */
+  }
+  return true;
+}
+#endif
 
 /* Online: copy the session's updated records back into our own save, with their real PINs. */
 static void bring_back(void) {
@@ -585,7 +601,7 @@ static void handle_events(void) {
         }
         if (e.key.key == SDLK_F2) cycle_aspect();
         /* not a repeat: a held Esc that just closed the menu must not reopen it */
-        if (e.key.key == SDLK_ESCAPE && !e.key.repeat) H.menu_request = 1;
+        if ((e.key.key == SDLK_ESCAPE || e.key.key == SDLK_AC_BACK) && !e.key.repeat) H.menu_request = 1;
         break;
       case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
         if (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_STICK || e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) {
@@ -607,6 +623,7 @@ static void handle_events(void) {
       default: break;
     }
   }
+  if (touch_take_menu()) H.menu_request = 1; /* the on-screen Menu button */
 }
 
 /* Keep game time in step with wall time: the arcade's 57 Hz. This is the only clock; with
@@ -746,6 +763,10 @@ static void restart_with(const char* const* extra) {
 #if defined(_WIN32)
   for (int i = 0; i < m; ++i) av[i] = win_quote(av[i]);
   _execv(g_argv[0], (const char* const*)av);
+#elif defined(__ANDROID__)
+  /* An app cannot start itself again: close, and the next start picks the settings up. */
+  fprintf(stderr, "closing; start the game again\n");
+  exit(0);
 #elif defined(__linux__)
   execv("/proc/self/exe", av);
 #elif defined(__APPLE__)
@@ -808,6 +829,7 @@ static void run_menu(void) {
   const MenuHost host = {H.window, menu_present, menu_frame_texture, menu_apply, menu_quit, menu_restart, menu_idle, menu_online,
                          menu_online_summary, menu_online_build};
   if (menu_run(&host) != 0) fprintf(stderr, "the menu is unavailable (see above)\n");
+  touch_reset(); /* the menu took the events: a finger lifted in there would stay down here */
   audio_restart(); /* resumes once a full buffer is queued again */
   /* game time continues from here: no catching up on the time spent paused */
   H.wall_base_ns = SDL_GetTicksNS();
@@ -875,6 +897,7 @@ static void on_frame(void* user, uint64_t frame) {
     frame_rect(ww, wh, &dx, &dy, &dw, &dh);
     renderer_gl_present(ww, wh, dx, dy, dw, dh, g_settings.sharp_scaling);
     draw_net_overlay(ww, wh);
+    if (!H.net_connecting) touch_draw(H.window); /* the on-screen controls, when in use */
     if (dump && H.dump_window) {
       char path[1024];
       snprintf(path, sizeof path, "%s/win_%06llu.png", H.dump_dir, (unsigned long long)frame);
@@ -967,7 +990,7 @@ static void stall_report(void) {
   for (int k = 0; k < 96; ++k) fprintf(stderr, "%s%08X", k % 12 ? " " : "\n  ", recomp_call_ring[(recomp_call_pos - 1 - (uint32_t)k) & (RECOMP_CALL_RING - 1)]);
   fprintf(stderr, "\n");
 #endif
-#if defined(__linux__) || defined(__APPLE__)
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(__APPLE__)
   {
     /* host stack: the generated func_XXXXXXXX frames show where the game is waiting */
     void* frames[64];
@@ -1247,7 +1270,51 @@ static void net_status(const char* text) {
   if (H.window) update_title(H.aspect);
 }
 
+#ifdef __ANDROID__
+/* Android keeps the process after the activity has closed and can run main() in it again, with
+   everything static as the last run left it: always end the process, so each start is a new one. */
+static int host_main(int argc, char** argv);
+
+/* The game does not run on the thread SDL starts main() on, but on one of its own with a very
+   large stack (address space only: untouched pages cost nothing). Its top is the thread's working
+   stack, far more than the 1 MB of SDL's thread; the rest is the pool the game processes' fiber
+   stacks are taken from, so that calls into Java (SDL makes them for events, sound and the
+   window) always come from inside the calling thread's stack, which Android's runtime checks. */
+#define HOST_STACK_LOW (2u << 20)    /* left alone: the runtime's guard pages are at the bottom */
+#define HOST_STACK_POOL (296u << 20) /* 256 processes of 1 MB, and the 8 MB main stacks exec makes */
+#define HOST_STACK_OWN (32u << 20)
+static struct { int argc; char** argv; } g_host_args;
+
+static int SDLCALL host_thread(void* arg) {
+  (void)arg;
+  pthread_attr_t attr;
+  void* base;
+  size_t size;
+  if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+    if (pthread_attr_getstack(&attr, &base, &size) == 0 && size >= HOST_STACK_LOW + HOST_STACK_POOL + HOST_STACK_OWN / 2)
+      recomp_fiber_pool((char*)base + HOST_STACK_LOW, HOST_STACK_POOL);
+    pthread_attr_destroy(&attr);
+  }
+  exit(host_main(g_host_args.argc, g_host_args.argv));
+}
+
 int main(int argc, char** argv) {
+  g_host_args.argc = argc, g_host_args.argv = argv;
+  const SDL_PropertiesID props = SDL_CreateProperties();
+  SDL_SetPointerProperty(props, SDL_PROP_THREAD_CREATE_ENTRY_FUNCTION_POINTER, (void*)host_thread);
+  SDL_SetStringProperty(props, SDL_PROP_THREAD_CREATE_NAME_STRING, "game");
+  SDL_SetNumberProperty(props, SDL_PROP_THREAD_CREATE_STACKSIZE_NUMBER, (Sint64)HOST_STACK_LOW + HOST_STACK_POOL + HOST_STACK_OWN);
+  SDL_Thread* t = SDL_CreateThreadWithProperties(props);
+  SDL_DestroyProperties(props);
+  if (!t) exit(host_main(argc, argv)); /* no such thread: as before, on SDL's */
+  SDL_WaitThread(t, NULL);
+  return 0;
+}
+
+static int host_main(int argc, char** argv) {
+#else
+int main(int argc, char** argv) {
+#endif
 #ifdef _WIN32
   attach_parent_console();
 #endif
@@ -1258,9 +1325,20 @@ int main(int argc, char** argv) {
   static char data_ram[1100], data_regs[1100], data_disk[1100], data_sound[1100];
   {
     /* A launcher build keeps its data in data/ next to the executable. */
-    const char* base = SDL_GetBasePath();
+    const char* base = host_base_path();
     if (base) {
       snprintf(data_ram, sizeof data_ram, "%sdata/entry_ram.bin", base);
+#ifdef __ANDROID__
+      if (!file_exists(data_ram)) {
+        /* nowhere else to look: say where the files go (see docs/android.md) */
+        char why[1500];
+        snprintf(why, sizeof why, "The game's data files are missing.\n\nCopy the data folder of a build made with the "
+                 "launcher on a computer to:\n\n%sdata/", base);
+        fprintf(stderr, "%s\n", why);
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NBA Showtime", why, NULL);
+        return EXIT_NO_DATA;
+      }
+#endif
       if (file_exists(data_ram)) {
         snprintf(data_regs, sizeof data_regs, "%sdata/entry_regs.json", base);
         snprintf(data_disk, sizeof data_disk, "%sdata/nbashowt.chd", base);
@@ -1454,12 +1532,28 @@ int main(int argc, char** argv) {
     fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
     return EXIT_NO_GRAPHICS;
   }
+#ifdef __ANDROID__
+  SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1"); /* Back opens the menu (as Esc does) */
+  SDL_AddEventWatch(android_lifecycle, NULL);
+  /* Set here rather than in the manifest: turning a portrait phone at launch from there makes
+     Android close and reopen the activity, which SDL takes as the end of the program. */
+  SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#endif
+#ifdef NBA_GLES
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+#else
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+#endif
   SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
   SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
   if (g_settings.fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
+#ifdef __ANDROID__
+  flags |= SDL_WINDOW_FULLSCREEN; /* always: hides the status and navigation bars */
+#endif
   if (hidden) flags |= SDL_WINDOW_HIDDEN;
   H.window = SDL_CreateWindow("NBA Showtime", win_w, win_h, flags);
   if (!H.window) { fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError()); return EXIT_NO_GRAPHICS; }

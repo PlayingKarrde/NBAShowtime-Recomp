@@ -169,6 +169,9 @@ extern RecompHostApi recomp_host;
 RECOMP_HOST_FUNCS(RECOMP_X_DECL)
 #undef RECOMP_X_DECL
 void recomp_fpu_host_sync(void); /* re-apply the FPU mode after a host context switch */
+/* Android only: memory inside the calling thread's own stack for the game processes' fiber
+   stacks (runtime/src/proc.c says why). Call before the game starts. */
+void recomp_fiber_pool(void* base, size_t size);
 #endif
 
 /* Vegas BIOS: dispatch syscall `code` the way the BIOS exception handler does

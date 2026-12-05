@@ -18,6 +18,7 @@
 
 #include "../../runtime/src/ioasic.h"
 #include "settings.h"
+#include "touch.h"
 
 /* bit masks (active low in the registers; kept active high here) */
 enum { SYS_COIN1 = 0x1, SYS_COIN2 = 0x2, SYS_START1 = 0x4, SYS_TEST = 0x10, SYS_START2 = 0x20, SYS_SERVICE = 0x40,
@@ -41,6 +42,7 @@ typedef struct {
 static struct {
   SDL_Gamepad* pads[4];
   Player kb[4], pad[4];
+  Player touch; /* the on-screen controls (touch.c): player 1 */
   Press script[128];
   int nscript;
   int hold; /* after the menu: ignore buttons until all are released */
@@ -85,6 +87,7 @@ static void close_pad(SDL_JoystickID id) {
 void input_event(const SDL_Event* e) {
   if (e->type == SDL_EVENT_GAMEPAD_ADDED) open_pad(e->gdevice.which);
   else if (e->type == SDL_EVENT_GAMEPAD_REMOVED) close_pad(e->gdevice.which);
+  touch_event(e);
 }
 
 static int key_down(const bool* k, const SDL_Scancode* slots) {
@@ -153,6 +156,14 @@ void input_hold_until_released(void) { I.hold = 1; }
 void input_sample(uint64_t frame, InputFrame* out) {
   read_keyboard();
   read_pads();
+  {
+    TouchState t;
+    touch_state(&t);
+    memset(&I.touch, 0, sizeof I.touch);
+    I.touch.ax = t.ax, I.touch.ay = t.ay, I.touch.analog = t.analog;
+    I.touch.buttons = (t.a ? BTN_A : 0) | (t.b ? BTN_B : 0) | (t.turbo ? BTN_TURBO : 0);
+    I.touch.start = t.start, I.touch.coin = t.coin;
+  }
   if (I.hold) { /* the button that closed the menu must not reach the game */
     int any = 0;
     for (int i = 0; i < 4; ++i) {
@@ -160,6 +171,8 @@ void input_sample(uint64_t frame, InputFrame* out) {
       I.kb[i].buttons = I.kb[i].start = I.kb[i].coin = 0;
       I.pad[i].buttons = I.pad[i].start = I.pad[i].coin = 0;
     }
+    any |= I.touch.buttons | I.touch.start | I.touch.coin;
+    I.touch.buttons = I.touch.start = I.touch.coin = 0;
     if (!any) I.hold = 0;
   }
   uint16_t sys = 0, in1 = 0, in2 = 0;
@@ -167,22 +180,25 @@ void input_sample(uint64_t frame, InputFrame* out) {
   for (int i = 0; i < 4; ++i) {
     const Player* k = &I.kb[i];
     const Player* g = &I.pad[i];
+    static const Player none;
+    const Player* t = i == 0 ? &I.touch : &none;
     int x, y;
     if (g->analog) { x = pos49(g->ax); y = pos49(g->ay); }
+    else if (t->analog) { x = pos49(t->ax); y = pos49(t->ay); }
     else {
       const int dx = k->dx ? k->dx : g->dx, dy = k->dy ? k->dy : g->dy;
       x = 3 + 3 * dx;
       y = 3 + 3 * dy;
     }
     out->stick[i] = (uint8_t)(x | y << 4);
-    const int b = k->buttons | g->buttons;
+    const int b = k->buttons | g->buttons | t->buttons;
     const uint16_t bits = (uint16_t)(((b & BTN_A) ? 0x10 : 0) | ((b & BTN_B) ? 0x20 : 0) | ((b & BTN_TURBO) ? 0x40 : 0));
     if (i == 0) in1 |= bits;
     else if (i == 1) in1 |= (uint16_t)(bits << 8);
     else if (i == 2) in2 |= bits;
     else in2 |= (uint16_t)(bits << 8);
-    if (k->start || g->start) sys |= kStart[i];
-    if (k->coin || g->coin) sys |= kCoin[i];
+    if (k->start || g->start || t->start) sys |= kStart[i];
+    if (k->coin || g->coin || t->coin) sys |= kCoin[i];
   }
   const bool* key = SDL_GetKeyboardState(NULL);
   if (key[SDL_SCANCODE_F9]) sys |= SYS_SERVICE;

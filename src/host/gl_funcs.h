@@ -1,9 +1,28 @@
 // OpenGL 3.3 core entry points used by the host renderer, loaded through SDL (works on Linux
 // and Windows without a separate loader library).
+//
+// On Android the context is OpenGL ES 3.0 (NBA_GLES). Everything used here exists there under the
+// same name and with the same constants, except: glClearDepth (glClearDepthf), the texture LOD
+// bias parameter (a shader argument instead, renderer_gl.c) and the shader header.
 #ifndef NBA_GL_FUNCS_H
 #define NBA_GL_FUNCS_H
 
 #include <SDL3/SDL_opengl.h>
+
+/* Also a CMake option (-DNBA_GLES=ON): the ES renderer on a desktop whose driver offers ES
+   contexts, to test this path without a device. */
+#if defined(__ANDROID__) && !defined(NBA_GLES)
+#define NBA_GLES 1
+#endif
+
+/* First lines of every shader. The sources say NBA_NOPERSP for `noperspective`, which ES lacks
+   (and does not need here: every vertex has w = 1). */
+#ifdef NBA_GLES
+#define NBA_GLSL_HEADER \
+  "#version 300 es\nprecision highp float;\nprecision highp int;\n#define NBA_GLES 1\n#define NBA_NOPERSP\n"
+#else
+#define NBA_GLSL_HEADER "#version 330 core\n#define NBA_NOPERSP noperspective\n"
+#endif
 
 /* GL 1.0/1.1 entry points have no PFN typedefs in glext.h */
 typedef void(APIENTRYP PFNGLGENTEXTURESPROC)(GLsizei n, GLuint* textures);
@@ -23,6 +42,7 @@ typedef void(APIENTRYP PFNGLDEPTHMASKPROC)(GLboolean flag);
 typedef void(APIENTRYP PFNGLCOLORMASKPROC)(GLboolean r, GLboolean g, GLboolean b, GLboolean a);
 typedef void(APIENTRYP PFNGLCLEARCOLORPROC)(GLfloat r, GLfloat g, GLfloat b, GLfloat a);
 typedef void(APIENTRYP PFNGLCLEARDEPTHPROC)(GLdouble depth);
+typedef void(APIENTRYP NBA_PFNGLCLEARDEPTHFPROC)(GLfloat depth);
 typedef void(APIENTRYP PFNGLCLEARPROC)(GLbitfield mask);
 typedef GLenum(APIENTRYP PFNGLGETERRORPROC)(void);
 typedef void(APIENTRYP PFNGLPIXELSTOREIPROC)(GLenum pname, GLint param);
@@ -30,6 +50,12 @@ typedef void(APIENTRYP PFNGLREADPIXELSPROC)(GLint x, GLint y, GLsizei width, GLs
                                            GLenum type, void* pixels);
 typedef const GLubyte*(APIENTRYP PFNGLGETSTRINGPROC)(GLenum name);
 typedef void(APIENTRYP PFNGLFINISHPROC)(void);
+
+#ifdef NBA_GLES
+#define NBA_GL_CLEARDEPTH(X) X(NBA_PFNGLCLEARDEPTHFPROC, glClearDepthf)
+#else
+#define NBA_GL_CLEARDEPTH(X) X(PFNGLCLEARDEPTHPROC, glClearDepth)
+#endif
 
 #define NBA_GL_FUNCS(X)                                                                          \
   X(PFNGLGENBUFFERSPROC, glGenBuffers)                                                           \
@@ -78,7 +104,7 @@ typedef void(APIENTRYP PFNGLFINISHPROC)(void);
   X(PFNGLDEPTHMASKPROC, glDepthMask)                                                             \
   X(PFNGLCOLORMASKPROC, glColorMask)                                                             \
   X(PFNGLCLEARCOLORPROC, glClearColor)                                                           \
-  X(PFNGLCLEARDEPTHPROC, glClearDepth)                                                           \
+  NBA_GL_CLEARDEPTH(X)                                                                           \
   X(PFNGLCLEARPROC, glClear)                                                                     \
   X(PFNGLGETERRORPROC, glGetError)                                                               \
   X(PFNGLPIXELSTOREIPROC, glPixelStorei)                                                         \
@@ -137,7 +163,11 @@ NBA_GL_FUNCS(NBA_GL_DECLARE)
 #define glDepthMask nba_glDepthMask
 #define glColorMask nba_glColorMask
 #define glClearColor nba_glClearColor
+#ifdef NBA_GLES
+#define glClearDepth(d) nba_glClearDepthf((GLfloat)(d))
+#else
 #define glClearDepth nba_glClearDepth
+#endif
 #define glClear nba_glClear
 #define glGetError nba_glGetError
 #define glPixelStorei nba_glPixelStorei

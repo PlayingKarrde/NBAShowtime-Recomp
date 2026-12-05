@@ -10,12 +10,18 @@
 #define GAME_LIB "nbagame.dll"
 #elif defined(__APPLE__)
 #define GAME_LIB "nbagame.dylib"
+#elif defined(__ANDROID__)
+#define GAME_LIB "libnbagame.so" /* packaged in the APK with the engine: found by name */
 #else
 #define GAME_LIB "nbagame.so"
 #endif
 
 void game_library_default_path(char* out, size_t n) {
+#ifdef __ANDROID__
+  const char* base = NULL;
+#else
   const char* base = SDL_GetBasePath();
+#endif
   snprintf(out, n, "%s%s", base ? base : "", GAME_LIB);
 }
 

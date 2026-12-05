@@ -64,6 +64,9 @@ void settings_load(void);                  /* defaults, then the file if there i
 void settings_override(unsigned which);    /* the command line set these fields */
 void settings_touched(unsigned which);     /* the menu changed these fields: save them */
 void settings_save(void);
+/* The folder the engine's files are looked up in (ends with a separator), or NULL: next to the
+   executable; on Android the app's folder on shared storage (Android/data/<package>/files/). */
+const char* host_base_path(void);
 const char* settings_path(void);
 const char* settings_dir(void);
 /* the lobby server online games use with the current settings, or NULL for none (direct) */

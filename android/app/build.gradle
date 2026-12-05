@@ -1,0 +1,140 @@
+// The Android app: SDL's Java activity around the engine (libmain.so), SDL3 and the game library
+// (libnbagame.so). See docs/android.md.
+//
+// The native code is built here with CMake directly (the repository's CMakeLists.txt and the
+// NDK's toolchain file), one build tree per ABI, rather than through externalNativeBuild: the
+// game's C code only exists on the machine that generated it from the ROM, and this way any
+// CMake on the PATH will do.
+//
+//   gradlew assembleDebug -Pnba.generated=<folder with the recompiled C code>
+//
+// Options (-P on the command line, or in ~/.gradle/gradle.properties):
+//   nba.generated   the launcher's <build folder>/.build/generated (nbalauncher --keep-build);
+//                   default ../generated (a developer tree)
+//   nba.abis        ABIs to build, comma separated: arm64-v8a (default), x86_64 (emulators)
+//   nba.ndkVersion  NDK to use; default: the newest one installed in the SDK
+//   nba.sdl3        an unpacked SDL3 source tree; default: downloaded into build/deps
+plugins {
+    id 'com.android.application'
+}
+
+def repoRoot = rootProject.projectDir.parentFile
+def sdlVersion = '3.4.20'
+def abis = (findProperty('nba.abis') ?: 'arm64-v8a').toString().split(',').collect { it.trim() }.findAll { it }
+def generatedDir = file(findProperty('nba.generated') ?: new File(repoRoot, 'generated'))
+def depsDir = layout.buildDirectory.dir('deps').get().asFile
+def sdlDir = findProperty('nba.sdl3') ? file(findProperty('nba.sdl3')) : new File(depsDir, "SDL3-${sdlVersion}")
+def jniLibsDir = layout.buildDirectory.dir('jniLibs').get().asFile
+def cmakePath = { File f -> f.absolutePath.replace(File.separator, '/') }
+
+// The SDK folder: local.properties (Android Studio writes it), or the usual variables.
+def sdkDir = {
+    def props = new Properties()
+    def local = rootProject.file('local.properties')
+    if (local.exists()) local.withInputStream { props.load(it) }
+    def dir = props.getProperty('sdk.dir') ?: System.getenv('ANDROID_HOME') ?: System.getenv('ANDROID_SDK_ROOT')
+    if (!dir) throw new GradleException('Android SDK not found: set ANDROID_HOME, or sdk.dir in android/local.properties')
+    return new File(dir)
+}()
+
+// The NDK: the version asked for, else the newest installed.
+def ndkVer = findProperty('nba.ndkVersion') ?: {
+    def installed = (new File(sdkDir, 'ndk').listFiles() ?: [] as File[]).findAll { new File(it, 'build/cmake/android.toolchain.cmake').exists() }
+    if (!installed) throw new GradleException("No NDK in ${sdkDir}/ndk: install one with the SDK manager (\"NDK (Side by side)\")")
+    def key = { File f -> f.name.split('\\.').collect { (it.isInteger() ? it.toInteger() : 0) as Integer } }
+    return installed.max { a, b ->
+        def x = key(a), y = key(b)
+        for (int i = 0; i < Math.min(x.size(), y.size()); ++i) if (x[i] != y[i]) return x[i] <=> y[i]
+        return x.size() <=> y.size()
+    }.name
+}()
+def ndkDir = new File(sdkDir, "ndk/${ndkVer}")
+
+def version = {
+    // the newest release notes name the version (packaging/release-notes/vX.Y.Z.md)
+    def notes = (new File(repoRoot, 'packaging/release-notes').listFiles() ?: [] as File[])
+            .collect { it.name }.findAll { it ==~ /v\d+\.\d+\.\d+\.md/ }
+            .collect { it[1..-4].split('\\.').collect { it.toInteger() } }
+    notes ? notes.max { a, b -> a[0] <=> b[0] ?: a[1] <=> b[1] ?: a[2] <=> b[2] } : [0, 0, 0]
+}()
+
+android {
+    namespace = 'io.github.playingkarrde.nbashowtime'
+    compileSdk = 36
+    ndkVersion = ndkVer // strips the libraries
+    defaultConfig {
+        applicationId = 'io.github.playingkarrde.nbashowtime'
+        minSdk = 24
+        targetSdk = 35
+        versionCode = version[0] * 10000 + version[1] * 100 + version[2]
+        versionName = version.join('.')
+        ndk { abiFilters.addAll(abis) }
+    }
+    sourceSets.main {
+        java.srcDir new File(sdlDir, 'android-project/app/src/main/java')
+        jniLibs.srcDirs = [jniLibsDir]
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
+    }
+    packaging {
+        // Unpacked at install, as SDL expects to find libmain.so in the app's library folder.
+        jniLibs { useLegacyPackaging = true }
+    }
+    buildTypes {
+        release {
+            minifyEnabled = false
+            // Not for a store: signed with the debug key so that it installs as built.
+            signingConfig = signingConfigs.debug
+        }
+    }
+    lint { abortOnError = false }
+}
+
+// ---- SDL3's source (its Java half is compiled into the app, its C half built below) ----
+def fetchSdl = tasks.register('fetchSdl') {
+    def marker = new File(sdlDir, 'android-project/app/src/main/java/org/libsdl/app/SDLActivity.java')
+    outputs.file(marker)
+    onlyIf { !marker.exists() }
+    doLast {
+        if (findProperty('nba.sdl3')) throw new GradleException("nba.sdl3=${sdlDir} is not an SDL3 source tree")
+        def url = "https://github.com/libsdl-org/SDL/releases/download/release-${sdlVersion}/SDL3-${sdlVersion}.tar.gz"
+        def tgz = new File(depsDir, "SDL3-${sdlVersion}.tar.gz")
+        depsDir.mkdirs()
+        logger.lifecycle("Downloading ${url}")
+        new URL(url).withInputStream { i -> tgz.withOutputStream { it << i } }
+        copy {
+            from tarTree(resources.gzip(tgz))
+            into depsDir
+        }
+        tgz.delete()
+    }
+}
+
+// ---- native libraries ----
+def nativeTasks = abis.collect { abi ->
+    def buildDir = layout.buildDirectory.dir("native/${abi}").get().asFile
+    def outDir = new File(jniLibsDir, abi)
+    def configure = tasks.register("configureNative_${abi}", Exec) {
+        dependsOn fetchSdl
+        doFirst {
+            if (!(generatedDir.listFiles() ?: [] as File[]).any { it.name.endsWith('.c') })
+                throw new GradleException("No recompiled game code in ${generatedDir}.\n" +
+                        "Build the game with the launcher on this computer first (nbalauncher --rom ... --out DIR --keep-build)\n" +
+                        "and pass -Pnba.generated=DIR/.build/generated. See docs/android.md.")
+        }
+        commandLine 'cmake', '-S', cmakePath(repoRoot), '-B', cmakePath(buildDir), '-G', 'Ninja',
+                "-DCMAKE_TOOLCHAIN_FILE=${cmakePath(new File(ndkDir, 'build/cmake/android.toolchain.cmake'))}",
+                "-DANDROID_ABI=${abi}", '-DANDROID_PLATFORM=android-24', '-DCMAKE_BUILD_TYPE=Release',
+                "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=${cmakePath(outDir)}",
+                "-DNBA_GENERATED_DIR=${cmakePath(generatedDir)}",
+                "-DFETCHCONTENT_SOURCE_DIR_SDL3=${cmakePath(sdlDir)}"
+    }
+    tasks.register("buildNative_${abi}", Exec) {
+        dependsOn configure
+        commandLine 'cmake', '--build', cmakePath(buildDir), '--target', 'nbashowtime', 'nbagame'
+    }
+}
+
+tasks.named('preBuild') { dependsOn fetchSdl, nativeTasks }
