@@ -1332,8 +1332,8 @@ int main(int argc, char** argv) {
       if (!file_exists(data_ram)) {
         /* nowhere else to look: say where the files go (see docs/android.md) */
         char why[1500];
-        snprintf(why, sizeof why, "The game's data files are missing.\n\nCopy the data folder of a build made with the "
-                 "launcher on a computer to:\n\n%sdata/", base);
+        snprintf(why, sizeof why, "The game files are missing.\n\nBuild them on a computer with the launcher (Build for: "
+                 "Android) and copy what it makes, the nbagame .so file and the data folder, to:\n\n%s", base);
         fprintf(stderr, "%s\n", why);
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NBA Showtime", why, NULL);
         return EXIT_NO_DATA;

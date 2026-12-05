@@ -1,69 +1,84 @@
 # Android
 
 An Android build of the engine: the same runtime, renderer, audio, input and in-game menu as on
-the desktop, packaged as an APK with SDL3 and the game library. It is a first port: see
-[Status](#status) for what has and hasn't been tested.
+the desktop, as an app. See [Status](#status) for what has and hasn't been tested.
 
-Nothing can be compiled on the device, so the game library is built on a computer, from the C code
-the launcher generates from your ROM set, and goes into your own APK. **An APK built this way
-contains code derived from the ROM: it is for your own devices, not for sharing.** The disk image
-and boot data are not in the APK; they are copied to the device once.
+As on the desktop, the game comes in two parts. The **app** (the APK) is the engine and SDL3 and
+holds nothing from the ROM: it is built by GitHub and attached to each release. The **game
+files** come from your ROM set: nothing can be compiled on the device, so the launcher makes them
+on a computer and you copy them to the device once. **The game files contain code and data
+derived from the ROM: they are for your own devices, not for sharing.**
 
-## What you need
-- A build of the game made by `nbalauncher` on the computer (it writes the recompiled C and
-  `data/`), see [launcher.md](launcher.md).
-- The Android SDK with a platform (`platforms;android-36`), build tools and an NDK (r21 or newer;
-  the newest one installed is used), and a JDK 17 or newer. `ANDROID_HOME` must point at the SDK,
-  or `android/local.properties` must have `sdk.dir=...`.
-- CMake 3.20+ and Ninja on the `PATH` (the same as for a desktop build).
-- A device or emulator with Android 7.0 (API 24) or newer, a 64-bit processor (`arm64-v8a`, or
-  `x86_64` for emulators) and OpenGL ES 3.0.
-- Nothing else: there are on-screen controls for one player. A game controller or a keyboard
-  also works.
+## Installing
+You need a device with Android 7.0 (API 24) or newer, a 64-bit processor (`arm64-v8a`; the app
+also has `x86_64` for emulators) and OpenGL ES 3.0, and a computer with a release of this project
+(Windows, Linux or macOS) and your ROM set.
 
-## Building
-1. Build the game with the launcher, keeping its build folder (the generated C):
+1. Install `NBAShowtime-Recomp-<version>-Android.apk` from the release page on the device, and
+   start it once. It makes its folder and says the game files are missing.
+2. On the computer, run `nbalauncher`, choose your ROM set and an install folder, set **Build
+   for** to **Android** and press **Build**. Or on the command line:
 
-       nbalauncher --rom PATH/TO/romset.zip --out build-android/game --keep-build
+       nbalauncher --rom PATH/TO/romset.zip --out DIR --target android
 
-2. Build the APK (Gradle fetches the SDL3 source on the first run, and builds SDL3, the engine
-   and the game library with the NDK):
+   This makes `nbagame-arm64-v8a.so` (the game library) and `data/` in the install folder. If the
+   folder already holds a build for the computer, its `data/` is used as it is: the data is the
+   same for both. `--target android-x86_64` makes `nbagame-x86_64.so`, for emulators.
+3. Copy `nbagame-arm64-v8a.so` and the `data` folder to
+   `Android/data/io.github.playingkarrde.nbashowtime/files/` on the device, over USB or with adb:
 
-       cd android
-       ./gradlew assembleRelease -Pnba.generated=../build-android/game/.build/generated
+       adb push DIR/nbagame-arm64-v8a.so DIR/data /sdcard/Android/data/io.github.playingkarrde.nbashowtime/files/
 
-   The APK is `android/app/build/outputs/apk/release/app-release.apk`. Options (`-Pname=value`):
-
-   | option | meaning |
-   |---|---|
-   | `nba.generated` | folder with the recompiled C (default `generated/`, a developer tree) |
-   | `nba.abis` | ABIs to build, comma separated: `arm64-v8a` (default), `x86_64` (emulators) |
-   | `nba.ndkVersion` | the NDK to use (default: the newest installed) |
-   | `nba.sdl3` | an unpacked SDL3 source tree to use instead of downloading one |
-   | `nba.keystore`, `nba.keystorePassword`, `nba.keyAlias`, `nba.keyPassword` | a signing key of your own (see below) |
-   | `nba.engineOnly` | `true` leaves the game library out: a build check, not a playable APK |
-
-   The release build is signed with a key made for your computer on the first build,
-   `android/nbashowtime.keystore` (not in git). **Keep that file:** Android installs an update
-   over the app only if it is signed with the same key, and uninstalling the app deletes its
-   folder, data and saves included. `assembleDebug` also works (a debuggable app, signed with the
-   Android SDK's debug key).
-
-3. Install it, start it once (it makes its folder and says the data is missing), then copy the
-   launcher build's `data/` folder to the device:
-
-       adb install -r android/app/build/outputs/apk/release/app-release.apk
-       adb shell am start -n io.github.playingkarrde.nbashowtime/.NBAShowtimeActivity
-       adb push build-android/game/data /sdcard/Android/data/io.github.playingkarrde.nbashowtime/files/
-
-   The folder can also be copied over USB, to `Android/data/io.github.playingkarrde.nbashowtime/files/data`
-   on the device's storage. It holds `nbashowt.chd` (about 570 MB), `entry_ram.bin`,
-   `entry_regs.json`, `entry_nile.bin`, `entry_sio.bin` and `vegassio.bin`.
-
-4. Start the game again.
+   `data` holds `nbashowt.chd` (about 570 MB), `entry_ram.bin`, `entry_regs.json`,
+   `entry_nile.bin`, `entry_sio.bin` and `vegassio.bin`.
+4. Start the app again.
 
 `settings.ini`, the saves (`nvram.bin`, `disk.bin`) and `logs/nbashowtime.log` are in the same
-`files/` folder. Uninstalling the app deletes the folder, data included.
+`files/` folder. Uninstalling the app deletes the folder, game files included.
+
+**Updates:** install a newer APK over the app; the game files stay. When a release needs the game
+library rebuilt (the app says so at start), build for Android again with that release's launcher
+and copy the new `nbagame-arm64-v8a.so` over the old one.
+
+## Building the app yourself
+You need the Android SDK with a platform (`platforms;android-36`), build tools and an NDK (r21 or
+newer; the newest one installed is used), a JDK 17 or newer, and CMake 3.20+ and Ninja on the
+`PATH`. `ANDROID_HOME` must point at the SDK, or `android/local.properties` must have
+`sdk.dir=...`.
+
+    cd android
+    ./gradlew assembleRelease -Pnba.engineOnly=true
+
+Gradle fetches the SDL3 source on the first run and builds SDL3 and the engine with the NDK. The
+APK is `android/app/build/outputs/apk/release/app-release.apk`: the same app as the release's,
+signed with a key of your own, and it takes its game files from the device's folder as above.
+Options (`-Pname=value`):
+
+| option | meaning |
+|---|---|
+| `nba.engineOnly` | `true`: the app alone, as in a release. Without it the game library is built with the NDK and packaged in the APK (below) |
+| `nba.generated` | folder with the recompiled C, for an APK with the game library in it (default `generated/`, a developer tree) |
+| `nba.abis` | ABIs to build, comma separated: `arm64-v8a` (default), `x86_64` (emulators) |
+| `nba.ndkVersion` | the NDK to use (default: the newest installed) |
+| `nba.sdl3` | an unpacked SDL3 source tree to use instead of downloading one |
+| `nba.keystore`, `nba.keystorePassword`, `nba.keyAlias`, `nba.keyPassword` | a signing key of your own (see below) |
+
+The release build is signed with a key made for your computer on the first build,
+`android/nbashowtime.keystore` (not in git). **Keep that file:** Android installs an update over
+the app only if it is signed with the same key, and uninstalling the app deletes its folder,
+game files and saves included. For the same reason an APK you built and the release's APK don't
+install over each other. `assembleDebug` also works (a debuggable app, signed with the Android
+SDK's debug key).
+
+**An APK with the game in it.** Without `nba.engineOnly`, the game library is compiled with the
+NDK from the C code the launcher generates (`nbalauncher --rom ... --out DIR --keep-build`, then
+`-Pnba.generated=DIR/.build/generated`) and packaged in the APK as `libnbagame.so`. Only `data/`
+is copied to the device then. Such an APK contains code derived from the ROM: do not share it. A
+`nbagame-<abi>.so` in the device's folder is used in preference to the packaged library.
+
+The release workflow builds the app with `nba.engineOnly` and signs it with the project's key,
+kept in the repository secrets `ANDROID_KEYSTORE` (the keystore file, base64) and
+`ANDROID_KEYSTORE_PASSWORD` (key alias `nbashowtime`). Without the secrets it publishes no APK.
 
 ## Controls
 On-screen controls for player 1 are drawn over the game (`src/host/touch.c`): a stick on the left
@@ -94,9 +109,16 @@ Engine options can be passed for testing:
   own stack, and the game's processes call into SDL (and so into Java) from their fibers: so the
   engine runs on a thread of its own with a very large stack (330 MB reserved, used only as
   touched), and the fiber stacks are carved out of that stack (`recomp_fiber_pool`).
-- **Layout:** the engine is `libmain.so` (SDL's activity loads it and calls `SDL_main`), the game
-  library `libnbagame.so`, both in the APK. `host_base_path()` (`src/host/settings.c`) is the
-  app's folder on shared storage instead of the executable's folder.
+- **Layout:** the engine is `libmain.so` in the APK (SDL's activity loads it and calls
+  `SDL_main`). `host_base_path()` (`src/host/settings.c`) is the app's folder on shared storage
+  instead of the executable's folder.
+- **Game library:** the launcher compiles it with the bundled Zig, as on the desktop, for
+  `aarch64-linux-musl` or `x86_64-linux-musl`: Zig has no Android C library, and none is needed,
+  since the generated code calls nothing but the engine's hooks (it is linked with `-nostdlib`
+  and Zig's compiler-rt, and needs no symbol from outside). Android does not load code from
+  shared storage, so at start the engine copies `nbagame-<abi>.so` from the app's folder into
+  the app's private storage when it has changed, and loads it from there
+  (`src/host/game_loader.c`).
 - **Lifecycle:** the saves are also written when the app leaves the screen, since Android may end
   it there without notice.
 - **App:** it is declared as a game (`isGame`, `appCategory="game"` in the manifest), which is
@@ -134,11 +156,20 @@ Checked on a device (AYN Thor, Android 13, arm64):
 - The release build, signed with a local key, installs and runs there and on the emulator; the
   icon shows in the emulator's launcher.
 
+- The players' route: the app built without a game library, and `nbagame-arm64-v8a.so` made by
+  the launcher's Android build on Windows and copied to the app's folder. A 3D match runs at
+  1.00x there. The same on the emulator with `nbagame-x86_64.so`, from a clean install.
+
 GitHub builds the app without the game library on every push and pull request
-(`.github/workflows/android.yml`), so the port keeps compiling. No APK is published: one that
-plays needs the game library, built from your ROM.
+(`.github/workflows/android.yml`), so the port keeps compiling.
 
 Not checked yet:
+
+- The release workflow's Android job and an APK made by it.
+- The launcher's Android build on Linux and macOS, and its **Build for** choice in the window
+  (the command line was used).
+- Android 14 and newer on a device: loading the game library from the app's private storage
+  works on the Thor (Android 13) and on the Android 14 emulator.
 
 - Other devices, slower ones in particular. On the emulator the 3D scenes run at well under half
   speed; the time goes to the emulator's OpenGL translation, not to the game.
@@ -152,4 +183,4 @@ Known limits:
 - On-screen controls are for player 1 only, and their layout cannot be changed.
 - Online play does not work: the Online page is there and the app has the network permission, but
   hosting or joining restarts the engine, which on Android closes the app instead.
-- The launcher is not part of the app: the game is built on a computer, per APK.
+- The launcher is not part of the app: the game files are built on a computer and copied over.

@@ -14,7 +14,8 @@
 //   nba.abis        ABIs to build, comma separated: arm64-v8a (default), x86_64 (emulators)
 //   nba.ndkVersion  NDK to use; default: the newest one installed in the SDK
 //   nba.sdl3        an unpacked SDL3 source tree; default: downloaded into build/deps
-//   nba.engineOnly  true: leave the game library out (a build check: the APK cannot start a game)
+//   nba.engineOnly  true: the app alone, as in a release; its game library is the file the
+//                   launcher's Android build makes, copied to the device (docs/android.md)
 //   nba.keystore, nba.keystorePassword, nba.keyAlias, nba.keyPassword
 //                   the key that signs the release build; default: android/nbashowtime.keystore,
 //                   made on the first release build (see "signing" below)

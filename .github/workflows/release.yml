@@ -1,4 +1,5 @@
-# Builds the Windows, Linux and macOS releases and publishes them as one GitHub release.
+# Builds the Windows, Linux and macOS releases and the Android app, and publishes them as one
+# GitHub release.
 # Push a tag like v0.2.0 to build and publish it. A new release needs its notes first:
 # packaging/release-notes/<tag>.md (what's new) in the tagged commit, or nothing is built; the
 # release text is that file followed by packaging/release-notes/common.md (how to install). Run it by hand (Actions, Release, Run workflow)
@@ -263,8 +264,62 @@ jobs:
           name: macos
           path: dist/${{ env.PACKAGE }}.zip
 
+  # The Android app: the engine and SDL3, with no game library (the launcher's Android build makes
+  # that from the player's ROM set, and the player copies it to the device; see docs/android.md).
+  # It is signed with the project's key, from the repository secrets ANDROID_KEYSTORE (the
+  # keystore file, base64) and ANDROID_KEYSTORE_PASSWORD. Android only installs an update signed
+  # with the same key as the app it replaces, so without the secrets no APK is published.
+  android:
+    needs: notes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          submodules: recursive
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install Ninja
+        run: sudo apt-get install -y --no-install-recommends ninja-build
+
+      - name: Build the app
+        working-directory: android
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          sign=()
+          if [ -n "$KEYSTORE" ]; then
+            printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            sign=("-Pnba.keystore=$RUNNER_TEMP/release.keystore" "-Pnba.keystorePassword=$KEYSTORE_PASSWORD")
+            echo "SIGNED=true" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No ANDROID_KEYSTORE secret: the app is built as a check, but no APK is published."
+          fi
+          ./gradlew assembleRelease -Pnba.engineOnly=true -Pnba.abis=arm64-v8a,x86_64 "${sign[@]}" --no-daemon
+
+      - name: Check the APK
+        run: |
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          unzip -l "$apk" > apk.txt
+          for abi in arm64-v8a x86_64; do
+            grep -q "lib/$abi/libmain.so" apk.txt && grep -q "lib/$abi/libSDL3.so" apk.txt || { echo "missing libraries for $abi"; exit 1; }
+          done
+          if grep -q 'libnbagame' apk.txt; then echo "a game library in the release"; exit 1; fi
+          mkdir -p dist && cp "$apk" "dist/NBAShowtime-Recomp-$TAG-Android.apk"
+
+      - uses: actions/upload-artifact@v5
+        if: env.SIGNED == 'true'
+        with:
+          name: android
+          path: dist/*.apk
+
   publish:
-    needs: [windows, linux, macos]
+    needs: [windows, linux, macos, android]
     if: github.ref_type == 'tag' || inputs.tag != ''
     runs-on: ubuntu-latest
     steps:

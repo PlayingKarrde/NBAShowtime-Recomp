@@ -1,7 +1,6 @@
 # Checks that the Android port still builds: SDL3, the engine and the app around them, for arm64.
-# The game library is left out (nba.engineOnly): it is compiled from C code generated from the
-# ROM, which is not here. So the APK made here cannot start a game, and is not published.
-# See docs/android.md.
+# The game library is not part of the app (nba.engineOnly): the launcher builds it from the
+# player's ROM set. The release workflow builds the APK that is published. See docs/android.md.
 name: Android
 
 on:

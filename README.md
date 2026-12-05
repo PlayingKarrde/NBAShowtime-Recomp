@@ -134,7 +134,7 @@ If the sound crackles, raise `audio_buffer_ms` under `[audio]` in `settings.ini`
 | Linux | working, tested end to end |
 | Windows | engine and launcher build with clang/MinGW; the launcher's command-line build and the game run; not yet played through |
 | macOS | Apple Silicon: engine, launcher and the launcher's build run; boots to the attract mode and into a game with sound. Not yet played through. Intel Macs build from source |
-| Android | first port: the APK (engine, SDL3 and the game library cross-built on a computer) runs offline at full speed on an AYN Thor and on the Android emulator, with gamepad or on-screen controls; no online play. See [docs/android.md](docs/android.md) |
+| Android | first port: the app (APK) runs offline at full speed on an AYN Thor and on the Android emulator, with gamepad or on-screen controls; the launcher builds its game files on a computer (**Build for: Android**) and you copy them to the device; no online play. See [docs/android.md](docs/android.md) |
 
 ## Building from source
 You need CMake, Ninja, a C/C++ compiler (clang recommended: the runtime is about 40% slower
@@ -187,7 +187,7 @@ cmake --build build-clang          # now also builds nbagame.so from generated/
   and findings
 - [docs/launcher.md](docs/launcher.md): the launcher, the engine/game library split, updates
   and packaging
-- [docs/android.md](docs/android.md): building and installing the Android APK
+- [docs/android.md](docs/android.md): installing on Android, and building the app
 - [docs/hardware.md](docs/hardware.md): the Vegas hardware as seen by the BIOS and game
 - [docs/syscalls.md](docs/syscalls.md): the BIOS syscall table
 - [docs/disk-format.md](docs/disk-format.md): the game's hard disk format
